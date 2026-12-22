@@ -1,10 +1,10 @@
 #include <linkerbot/arm/a7_lite.hpp>
+#include <linkerbot/arm/motor_protocol.hpp>
 #include <linkerbot/can/errors.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -19,15 +19,6 @@ namespace linkerbot::arm {
             if (side == Side::kRight)
                 return 51;
             throw can::ValidationError("Invalid A7 Lite side");
-        }
-
-        can::Message command(uint32_t type, uint32_t motor) {
-            can::Message frame;
-            frame.is_extended = true;
-            frame.format = can::FrameFormat::kClassic;
-            frame.id = (type << 24) | (kMaster << 8) | motor;
-            frame.dlc = 8;
-            return frame;
         }
     } // namespace
 
@@ -45,25 +36,15 @@ namespace linkerbot::arm {
             if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max() ||
                 !(lo <= value && value <= hi))
                 throw can::ValidationError("Invalid A7 Lite joint position or limit");
-            auto &frame = frames[i];
-            frame = command(18, first_id_ + i);
-            frame.data[0] = 0x16; // loc_ref 0x7016, little endian
-            frame.data[1] = 0x70;
-            const float position = static_cast<float>(value);
-            uint32_t bits;
-            std::memcpy(&bits, &position, sizeof(bits));
-            for (unsigned j = 0; j < 4; ++j)
-                frame.data[4 + j] = static_cast<uint8_t>(bits >> (8 * j));
+            frames[i] = protocol::lite_register(first_id_ + i, 0x7016, protocol::float_word(value));
         }
         return frames;
     }
 
     A7LiteState::Frames A7LiteState::report_off_queries() const {
         Frames frames;
-        for (size_t i = 0; i < frames.size(); ++i) {
-            frames[i] = command(24, first_id_ + i);
-            frames[i].data = {1, 2, 3, 4, 5, 6, 0, 0};
-        }
+        for (size_t i = 0; i < frames.size(); ++i)
+            frames[i] = protocol::lite_command(first_id_ + i, 24);
         return frames;
     }
 

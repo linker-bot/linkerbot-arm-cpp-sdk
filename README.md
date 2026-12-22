@@ -1,8 +1,9 @@
 # LinkerBot Arm C++ core
 
-The C++17 target `linkerbot::arm` supports A7 Lite on classic CAN with extended
-identifiers. Use the same `linkerbot::can` runtime as the hand. The left arm
-uses motor IDs 61–67 and the right arm uses 51–57. The hand side is independent.
+The C++17 target `linkerbot::arm` provides classic CAN codecs for A7, P7,
+H75 and A7 Lite. Use the same `linkerbot::can` runtime as the hand. Each arm
+has seven joints in increasing motor ID order: 61–67 on the left, 51–57 on
+the right. The hand side is independent.
 
 ## Build and test without CAN hardware
 
@@ -20,7 +21,42 @@ A parent project can add the transport first, then call
 omit the source override to use an installed `linkerbot-transport` CMake package.
 The tests use the in-memory transport and do not open a physical CAN bus.
 
-## Device and state
+## Motor protocols
+
+`<linkerbot/arm/motor_protocol.hpp>` exposes frame builders and decoders in
+`linkerbot::arm::protocol`. Builders return `can::Message` values without
+opening an adapter or sending anything. Use the existing device session for
+transmission and route frames to the matching motor before decoding.
+
+| Drive | CAN address | Commands and feedback |
+| --- | --- | --- |
+| A7; P7 joints 1–5 | Standard motor ID | V1 opcode plus little-endian float32. Decode packed 0x08/0x0A feedback with that joint's measured register ranges. |
+| P7 joints 6–7 | Standard motor ID; Flash at 0x600 + ID | P-T-M control with 16/12-bit fields, status, fault and temperature. Flash replies match both motor and index. |
+| H75 | Standard motor ID | Signed big-endian IQ24 registers. Combined 0x94 reports position in Q16 and velocity/current in Q14. Supply each joint's ratio, RPM, current and profile scales to `H75Scale`; current is in amperes. |
+| A7 Lite | Extended; motor, master 0xFD and communication type | Type17/18 register I/O, MIT torque in ID bits 23..8 and four big-endian 16-bit fields, Type2/24 feedback. |
+
+For example, these are read-only discovery frames:
+
+```cpp
+#include <linkerbot/arm/motor_protocol.hpp>
+
+namespace wire = linkerbot::arm::protocol;
+const auto proximal = wire::probe(wire::Drive::A7V1, 61); // A7 or P7 joint 1
+const auto wrist = wire::probe(wire::Drive::P7V2, 66);   // P7 joint 6, Flash read
+const auto serial = wire::probe(wire::Drive::H75, 61);
+const auto lite = wire::probe(wire::Drive::A7Lite, 61); // Type17 loc_ref
+```
+
+Match replies with `matches_probe(drive, motor_id, frame)`. A proximal V1
+reply alone cannot distinguish A7 from P7. The P7 wrist uses different
+quantization from A7 Lite MIT, including rounding instead of truncation.
+
+The Python SDK uses these codecs through the transport extension's
+`arm_protocol` module. Its existing dispatcher and ArmCycle retain ownership
+of the receive routes, deadlines, enabled-state checks and scheduled sends.
+No additional CAN session is needed for the codecs.
+
+## A7 Lite device and state
 
 `A7Lite` takes a logical transport device and owns the seven extended receive
 routes. Give the hand a separate device on the same channel. The caller owns
