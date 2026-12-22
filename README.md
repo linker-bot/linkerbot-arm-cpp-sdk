@@ -122,6 +122,11 @@ Use `synchronized` for the common CSP progress of A7 Lite and H75, or
 `peaks` and `required_scale` check a sampled path against per-axis bounds,
 including reversals, initial acceleration and final braking.
 
+For long moves, keep the joint trajectory and sample `point(i)` on demand.
+It is random-access and has no playback cursor. Validate the full motion before
+admission, then reuse the same plan across bounded windows. Do not reset joint
+velocity or the last dispatch timestamp at a window boundary.
+
 When CMake finds Eigen3 3.3 or newer, `LINKERBOT_ARM_HAS_KINEMATICS` exposes
 `<linkerbot/arm/kinematics.hpp>`. Build an immutable `Kinematics` from the
 zero-configuration WORLD spatial Jacobian columns and TCP transform of a

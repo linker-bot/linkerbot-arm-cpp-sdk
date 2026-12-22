@@ -29,6 +29,19 @@ int main() {
     check(JointTrajectory::synchronized({0, 1}, {0, 1}, bounds, 0.01).size() == 0,
           "stationary CSP target");
 
+    // A streaming client can keep a bounded window even for a very slow
+    // trajectory. Reading the endpoint first must not advance a hidden cursor.
+    const auto slow = JointTrajectory::synchronized(
+        Joints(7, 0), Joints(7, 1), {Joints(7, 0.0001), Joints(7, 1), Joints(7, 1)}, 0.01);
+    check(slow.size() == 1000001, "slow trajectory truncated");
+    check(slow.point(slow.size() - 1) == Joints(7, 1), "slow trajectory endpoint");
+    const auto mid = slow.size() / 2;
+    const auto before = slow.point(mid - 1)[0];
+    const auto after = slow.point(mid)[0];
+    check(before < 0.5 && after > 0.5 && after - before <= 1e-6,
+          "discontinuous window boundary");
+    check(slow.point(0)[0] < before, "trajectory indexing must be independent");
+
     const auto p7 = JointTrajectory::independent({0, 0}, {1, 1}, {1, 10}, {2, 1}, 0.01);
     check(JointTrajectory::independent({0}, {0.5}, {1}, {0.5}, 0.01).size() == 200,
           "roundoff added a trailing sample");
