@@ -100,3 +100,45 @@ joint bounds in radians. It validates the whole input and returns raw Type18
 `loc_ref` frames. It never submits a motion command. The controller retains
 responsibility for enabled state, PP/CSP mode, feedback age, faults, stop
 handling and target admission. No mode, enable or limit changes are performed.
+
+## Offline kinematics and trajectory planning
+
+The C++ planners in `linkerbot::arm::planning` do not require a CAN session.
+Include `<linkerbot/arm/trajectory.hpp>` for joint-space plans. Speeds are in
+rad/s, acceleration and braking in rad/s² and the sampling period in seconds.
+
+```cpp
+using namespace linkerbot::arm::planning;
+Joints start(7, 0.0), goal(7, 0.05);
+Profiles limits{Joints(7, 0.2), Joints(7, 0.5), Joints(7, 0.35)};
+auto plan = JointTrajectory::synchronized(start, goal, limits, 0.01);
+for (size_t i = 0; i < plan.size(); ++i) {
+    const auto point = plan.point(i); // Sample only; no command is sent.
+}
+```
+
+Use `synchronized` for the common CSP progress of A7 Lite and H75, or
+`independent` for the P7 profile that stretches each axis to finish together.
+`peaks` and `required_scale` check a sampled path against per-axis bounds,
+including reversals, initial acceleration and final braking.
+
+When CMake finds Eigen3 3.3 or newer, `LINKERBOT_ARM_HAS_KINEMATICS` exposes
+`<linkerbot/arm/kinematics.hpp>`. Build an immutable `Kinematics` from the
+zero-configuration WORLD spatial Jacobian columns and TCP transform of a
+serial revolute chain. Applications using Pinocchio can include
+`<linkerbot/arm/kinematics_pinocchio.hpp>` and call
+`from_pinocchio(model, tcp_frame_id)` after applying their world and tool
+transforms. Link Pinocchio in that application only.
+
+`forward` returns a transform in metres with a row-major rotation matrix.
+`jacobian` returns TCP columns in LOCAL_WORLD_ALIGNED coordinates.
+`inverse` runs bounded damped least squares, returning no result on failure.
+`CartesianLine::next` samples XYZ translation and shortest-arc rotation;
+angles are RX, RY, RZ with rotation Rx × Ry × Rz. Seed each inverse solve
+with the previous solution. Reject failed solves before submitting a plan.
+
+The Python SDK keeps Pinocchio for URDF loading and custom models, plus
+SciPy dogbox/SLSQP for difficult IK targets. The extension reuses the
+calibrated Pinocchio model for built-in seven-axis arms. Without Eigen,
+joint trajectories remain available and Python handles FK, IK and MoveL
+interpolation. Python retains cancellation and the bounded MoveL retry policy.
