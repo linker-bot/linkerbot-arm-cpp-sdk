@@ -11,6 +11,7 @@
 
 namespace linkerbot::arm {
     enum class Side { kLeft, kRight };
+    [[nodiscard]] uint8_t first_motor(Side side);
 
     struct A7LiteFeedback {
         uint8_t motor_id = 0;
@@ -39,14 +40,21 @@ namespace linkerbot::arm {
         using Angles = std::array<double, 7>;
         using Limits = std::array<std::pair<double, double>, 7>;
         using Frames = std::array<can::Message, 7>;
+        // Per-joint velocity, kp, kd, feedforward torque. An empty entry
+        // denotes a register (PP/CSP) target rather than MIT impedance.
+        using MitTargets = std::array<std::optional<std::array<double, 4>>, 7>;
 
         explicit A7LiteState(Side side);
 
         // Wire encoder only. The motion controller checks drive mode, enable
         // state, feedback age and admission before submitting a position batch.
         [[nodiscard]] Frames encode_positions(const Angles &angles, const Limits &limits) const;
+        [[nodiscard]] Frames encode_targets(const Angles &angles, const Limits &limits,
+                                            const MitTargets &mit) const;
         [[nodiscard]] Frames report_off_queries() const;
 
+        // For callers owning a single-motor route instead of a full arm.
+        static std::optional<A7LiteFeedback> decode(const can::Message &frame, double received_at_s);
         std::optional<A7LiteFeedback> consume(const can::Message &frame, double received_at_s);
         [[nodiscard]] std::optional<A7LiteFeedback> latest(uint8_t motor_id) const;
         [[nodiscard]] std::optional<A7LiteSnapshot> snapshot(uint64_t after = 0) const;

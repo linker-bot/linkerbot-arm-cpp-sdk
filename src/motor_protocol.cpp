@@ -10,7 +10,6 @@ namespace linkerbot::arm::protocol {
     namespace {
         constexpr double kTau = 6.2831853071795864769;
         constexpr double kQ24 = 16777216.0;
-        constexpr uint8_t kMaster = 0xfd;
 
         can::Message packet(uint32_t id, uint8_t length, bool extended = false) {
             can::Message frame;
@@ -40,9 +39,10 @@ namespace linkerbot::arm::protocol {
             return base + (part > 0.5 || (part == 0.5 && base % 2 != 0));
         }
 
-        uint16_t ptm_field(double value, double lo, double hi, unsigned max = 4095) {
-            finite(value);
-            return static_cast<uint16_t>(nearest((std::clamp(value, lo, hi) - lo) / (hi - lo) * max));
+        uint32_t max_count(double lo, double hi, unsigned bits) {
+            if (!bits || bits > 32 || !(lo < hi) || !std::isfinite(hi - lo))
+                throw can::ValidationError("Invalid motor field range");
+            return static_cast<uint32_t>((uint64_t{1} << bits) - 1);
         }
 
         // A7 Lite uses truncation, not the P7 drive's nearest-count mapping.
@@ -105,21 +105,37 @@ namespace linkerbot::arm::protocol {
         return single;
     }
 
+    std::optional<std::pair<double, double>> v1_range(size_t field, double lower, double upper) {
+        if (field >= v1_limits.size() || !(lower < upper) || !std::isfinite(upper - lower))
+            return std::nullopt;
+        return std::pair{lower, (upper - lower) / (field == 0 ? 65535. : 4095.)};
+    }
+
     std::optional<Motion> v1_feedback(const can::Message &frame, const Ranges &ranges) {
         if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 ||
-            (frame.data[0] != 0x08 && frame.data[0] != 0x0a))
+            (frame.data[0] != v1::zero_current && frame.data[0] != v1::write_position))
             return std::nullopt;
         const auto raw = counts(frame);
         auto field = [&](size_t i) { return ranges[i].first + raw[i] * ranges[i].second; };
         return Motion{field(0), field(1), field(2)};
     }
 
+    uint32_t quantize(double value, double lo, double hi, unsigned bits) {
+        finite(value);
+        const auto max = max_count(lo, hi, bits);
+        return static_cast<uint32_t>(nearest((std::clamp(value, lo, hi) - lo) / (hi - lo) * max));
+    }
+
+    double dequantize(uint32_t raw, double lo, double hi, unsigned bits) {
+        return lo + (static_cast<double>(raw) / max_count(lo, hi, bits)) * (hi - lo);
+    }
+
     can::Message ptm(uint8_t motor, double angle, double velocity, double kp, double kd, double torque) {
-        const auto p = ptm_field(angle, -12.5, 12.5, 65535);
-        const auto v = ptm_field(velocity, -10, 10);
-        const auto k = ptm_field(kp, 0, 250);
-        const auto d = ptm_field(kd, 0, 50);
-        const auto t = ptm_field(torque, -50, 50);
+        const auto p = quantize(angle, -12.5, 12.5, 16);
+        const auto v = quantize(velocity, -10, 10, 12);
+        const auto k = quantize(kp, 0, 250, 12);
+        const auto d = quantize(kd, 0, 50, 12);
+        const auto t = quantize(torque, -50, 50, 12);
         auto frame = packet(motor, 8);
         frame.data = {uint8_t(p >> 8), uint8_t(p), uint8_t(v >> 4), uint8_t((v << 4) | (k >> 8)),
                       uint8_t(k), uint8_t(d >> 4), uint8_t((d << 4) | (t >> 8)), uint8_t(t)};
@@ -127,7 +143,7 @@ namespace linkerbot::arm::protocol {
     }
 
     can::Message p7_state(uint8_t motor, uint8_t suffix) {
-        if (suffix != 0xfa && suffix != 0xfc && suffix != 0xfd && suffix != 0xfe)
+        if (suffix != p7::query && suffix != p7::enable && suffix != p7::disable && suffix != p7::zero)
             throw can::ValidationError("Unsupported P7 state command");
         auto frame = packet(motor, 8);
         std::fill_n(frame.data.begin(), 7, 0xff);
@@ -136,7 +152,7 @@ namespace linkerbot::arm::protocol {
     }
 
     can::Message p7_flash(uint8_t motor, uint8_t index, std::optional<Word> value) {
-        auto frame = packet(0x600u + motor, 8);
+        auto frame = packet(p7::flash_base + motor, 8);
         frame.data[0] = 0x67;
         frame.data[1] = index;
         if (value)
@@ -148,7 +164,7 @@ namespace linkerbot::arm::protocol {
 
     std::optional<RegisterReply> flash_reply(uint8_t motor, const can::Message &frame) {
         const auto &d = frame.data;
-        if (!data_frame(frame) || frame.id != 0x600u + motor || frame.dlc != 8 ||
+        if (!data_frame(frame) || frame.id != p7::flash_base + motor || frame.dlc != 8 ||
             d[0] != motor || d[6] != 0 || d[7] != 0xff)
             return std::nullopt;
         return RegisterReply{d[1], {d[2], d[3], d[4], d[5]}};
@@ -158,7 +174,8 @@ namespace linkerbot::arm::protocol {
         if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 || frame.data[0] > 5)
             return std::nullopt;
         const auto [p, v, t] = counts(frame);
-        return P7Feedback{{-12.5 + p / 65535.0 * 25, -10 + v / 4095.0 * 20, -50 + t / 4095.0 * 100},
+        return P7Feedback{{dequantize(p, -12.5, 12.5, 16), dequantize(v, -10, 10, 12),
+                           dequantize(t, -50, 50, 12)},
                           frame.data[0], frame.data[6], frame.data[7]};
     }
 
@@ -168,6 +185,12 @@ namespace linkerbot::arm::protocol {
             throw can::ValidationError("Value exceeds the signed IQ24 range");
         const auto raw = static_cast<uint32_t>(nearest(value * kQ24));
         return {uint8_t(raw >> 24), uint8_t(raw >> 16), uint8_t(raw >> 8), uint8_t(raw)};
+    }
+
+    Word h75_gain(double value) {
+        if (!(0 <= value && value <= std::numeric_limits<int32_t>::max() / kQ24))
+            throw can::ValidationError("gain exceeds the nonnegative signed IQ24 range");
+        return iq24(value);
     }
 
     double read_iq24(const Word &value) { return signed_be(value.data(), 4) / kQ24; }
@@ -199,21 +222,21 @@ namespace linkerbot::arm::protocol {
     }
 
     double H75Scale::sensor(uint8_t opcode, const uint8_t *data, size_t length) const {
-        if (!data || !length || (opcode != 0x5f && length < 4))
+        if (!data || !length || (opcode != v1::temperature && length < 4))
             throw can::ValidationError("Short H75 sensor payload");
-        if (opcode == 0x5f)
+        if (opcode == v1::temperature)
             return signed_be(data, length >= 4 ? 4 : length >= 2 ? 2 : 1) / 256.0;
         const double value = signed_be(data, 4) / kQ24;
         switch (opcode) {
-        case 0x04: return value * current;
-        case 0x05: return value * rpm * kTau / 60 / gear;
-        case 0x06: return value * kTau / gear;
+        case v1::current: return value * current;
+        case v1::velocity: return value * rpm * kTau / 60 / gear;
+        case v1::position: return value * kTau / gear;
         default: throw can::ValidationError("Unsupported H75 sensor");
         }
     }
 
     std::optional<H75Feedback> H75Scale::feedback(const can::Message &frame) const {
-        if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 || frame.data[0] != 0x94)
+        if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 || frame.data[0] != v1::h75_motion)
             return std::nullopt;
         const auto *d = frame.data.data();
         return H75Feedback{signed_be(d + 1, 3) / 65536.0 * kTau / gear,
@@ -224,7 +247,7 @@ namespace linkerbot::arm::protocol {
     uint32_t lite_id(uint8_t motor, uint8_t type) {
         if (type > 31)
             throw can::ValidationError("Invalid A7 Lite command type");
-        return (uint32_t(type) << 24) | (kMaster << 8) | motor;
+        return (uint32_t(type) << 24) | (lite::master_id << 8) | motor;
     }
 
     can::Message lite_command(uint8_t motor, uint8_t type, bool flag) {
@@ -250,7 +273,7 @@ namespace linkerbot::arm::protocol {
     }
 
     std::optional<RegisterReply> lite_reply(uint8_t motor, const can::Message &frame) {
-        if (!data_frame(frame, true) || frame.dlc != 8 || frame.id != (0x110000fdu | (uint32_t(motor) << 8)))
+        if (!data_frame(frame, true) || frame.dlc != 8 || frame.id != ((0x11000000u | lite::master_id) | (uint32_t(motor) << 8)))
             return std::nullopt;
         const auto &d = frame.data;
         return RegisterReply{uint16_t(d[0] | (d[1] << 8)), {d[4], d[5], d[6], d[7]}};
@@ -270,10 +293,10 @@ namespace linkerbot::arm::protocol {
 
     can::Message probe(Drive drive, uint8_t motor) {
         switch (drive) {
-        case Drive::A7V1: return command(motor, 0x01);
-        case Drive::P7V2: return p7_flash(motor, 0x0a);
-        case Drive::H75: return command(motor, 0x02);
-        case Drive::A7Lite: return lite_register(motor, 0x7016);
+        case Drive::A7V1: return command(motor, v1::handshake);
+        case Drive::P7V2: return p7_flash(motor, p7::version);
+        case Drive::H75: return command(motor, v1::h75_serial);
+        case Drive::A7Lite: return lite_register(motor, lite::position);
         }
         throw can::ValidationError("Unknown arm drive");
     }
@@ -281,15 +304,15 @@ namespace linkerbot::arm::protocol {
     bool matches_probe(Drive drive, uint8_t motor, const can::Message &frame) {
         if (drive == Drive::A7Lite) {
             const auto reply = lite_reply(motor, frame);
-            return reply && reply->index == 0x7016;
+            return reply && reply->index == lite::position;
         }
         if (drive == Drive::P7V2) {
             const auto reply = flash_reply(motor, frame);
-            return reply && reply->index == 0x0a;
+            return reply && reply->index == p7::version;
         }
         if (!data_frame(frame) || frame.id != motor)
             return false;
-        return (drive == Drive::A7V1 && frame.dlc >= 5 && frame.data[0] == 0x01) ||
-               (drive == Drive::H75 && frame.dlc >= 7 && frame.data[0] == 0x02);
+        return (drive == Drive::A7V1 && frame.dlc >= 5 && frame.data[0] == v1::handshake) ||
+               (drive == Drive::H75 && frame.dlc >= 7 && frame.data[0] == v1::h75_serial);
     }
 } // namespace linkerbot::arm::protocol

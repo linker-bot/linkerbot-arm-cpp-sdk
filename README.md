@@ -5,6 +5,10 @@ H75 and A7 Lite. Use the same `linkerbot::can` runtime as the hand. Each arm
 has seven joints in increasing motor ID order: 61–67 on the left, 51–57 on
 the right. The hand side is independent.
 
+
+[Two arms and two hands](examples/dual_arm_hand/README.md) is a standalone
+C++ build with two simulated channels and an optional read-only SocketCAN run.
+
 ## Build and test without CAN hardware
 
 With a matching local `linkerbot-transport-cpp` checkout:
@@ -21,12 +25,117 @@ A parent project can add the transport first, then call
 omit the source override to use an installed `linkerbot-transport` CMake package.
 The tests use the in-memory transport and do not open a physical CAN bus.
 
+## Shared arm and hand sessions
+
+`<linkerbot/arm/device.hpp>` provides `ArmDevice` for A7, A7 Lite, P7 and H75.
+Give each arm and hand its own logical device on the shared channel. The arm
+owns its receive route and uses the same `ArmCycle` scheduler as the transport
+extension. The application drains `receive_until` and closes the device
+session after destroying the arm. For example, after opening an arm session:
+
+```cpp
+#include <linkerbot/arm/device.hpp>
+
+std::optional<linkerbot::arm::ArmSnapshot> sample(
+    const std::shared_ptr<linkerbot::transport::DeviceSession> &session,
+    linkerbot::arm::ArmModel model, linkerbot::arm::Side side,
+    linkerbot::transport::Deadline deadline) {
+    linkerbot::arm::ArmDevice arm(session, model, side);
+    arm.start_polling(0.02);  // 50 Hz; choose a period supported by the bus
+    while (linkerbot::transport::Clock::now() < deadline && arm.receive_until(deadline)) {
+        if (const auto state = arm.state().snapshot())
+            return state;
+    }
+    return std::nullopt;
+}
+```
+
+`query` sends one motion scan instead of starting a periodic plan. A7 and P7
+proximal joints use three read-only V1 registers per scan, P7 wrists use
+0xFA, H75 requires combined 0x94 firmware, and A7 Lite uses the report-OFF
+command described below. Configure non-default H75 scales before receiving
+motion data. Pass measured V1 ranges to `set_ranges` for packed feedback.
+All axis indexes are zero based. A new snapshot requires all three motion
+fields on all seven joints to advance; H75 reports current, not torque.
+
+`query_status` additionally reads mode and drive state. Drain and verify the
+responses as well as the send receipts. `request_enable(true, deadline)`
+requires fresh disabled feedback, a supported mode and a position on each
+axis. It does not write Flash, switch drive modes, release brakes or infer
+permission to move from a send receipt. `set_positions` requires confirmed
+enable, mode and position within the requested maximum age (default 0.5 s).
+Refresh status explicitly when using longer running plans. Supply seven
+limits in radians and, for each A7 Lite joint confirmed in MIT mode, a
+`MitTargets` entry containing velocity, kp, kd and feedforward torque.
+For P7, `set_wrist` sets the P-T-M gains and feedforward torque.
+Pure C++ `ArmDevice` polling only queries the wrists. It never repeats a
+motion command implicitly; applications requiring ongoing P-T-M control
+must keep sending explicit targets. The Python SDK retains its existing
+P7 watchdog policy on the shared C++ scheduler.
+
+`FeedbackPlan::from_rates` combines the requested measurements and selects
+the registers and intervals for each drive. Only install its packed
+`requests` on configured drives: V1 opcode 0x08 **writes** a current
+reference and requires verified PP mode and a packed-feedback range probe.
+For A7 Lite, `FeedbackPlan::configure_report_off` explicitly sends report-OFF
+twice and checks for a quiet interval and a fresh response from every motor.
+The read-only `ArmDevice` query path does not run these procedures.
+
+`request_enable(false, deadline)` blocks new targets and cancels queued,
+unclaimed motion. A writer that has already claimed a batch can still
+finish it. Check the disable receipt and fresh feedback before closing.
+`stop_polling` or destruction only releases scheduled work and routes;
+neither sends a disable command. When another dispatcher owns the route,
+use `ArmState` alone to encode batches and consume feedback.
+
+### Explicit drive transitions
+
+Stop polling, finish outstanding reads and check pending sends before
+calling these synchronous `ArmDevice` methods. They take exclusive use of
+the arm inbox, reject a concurrent reader and require matching replies
+after the writer claims a request. The deadline covers the whole call,
+including settling time and any rollback. Construction never initiates a
+drive transition.
+
+* `configure_modes(modes, deadline)` checks for disabled drives before a
+  mode write and verifies each change. H75 uses a common PP or CSP mode;
+  A7 Lite can mix PP, CSP and MIT. A7 and P7 accept PP only.
+* `configure_p7_flash(axis, group, deadline)` is the only operation here
+  that writes Flash. Select wrist index 5 or 6 and `P7Flash::PTM` or
+  `P7Flash::CurrentLoop` explicitly. Matching words are left untouched.
+  Changes require a disabled drive; allow time for a one-second save and
+  readback. An interruption may leave partial changes: inspect the drive
+  before retrying.
+* `enable_checked(deadline)` verifies modes and status, then requests
+  and confirms power on inactive drives. On failure it attempts to disable
+  only those drives it tried to enable. No mode change, Flash write or
+  brake release is implied.
+* H75 also requires `release_h75_brakes(deadline)` before motion. It
+  holds J1 and J2 at measured positions, checks drive enable and sends
+  brake commands. The drive status does not prove physical brake state.
+  A disabled or invalid status revokes that joint's permission at the
+  writer, even if an enabled status follows before the application reads it.
+  Explicitly release the affected brake again after verifying drive state.
+* `disable_checked(deadline)` blocks motion and interrupts maintenance waits.
+  It sends every permitted stop before collecting status replies. H75 brake
+  locks go first; a failed lock prevents power-off for that joint. Timeout
+  diagnostics distinguish a confirmed stop (`off`), a dispatched request
+  without confirmation (`sent-unconfirmed`) and uncertain transmission
+  (`tx-unconfirmed`). A claimed driver write can still finish after timeout.
+  An unconfirmed stop or rollback blocks enables until a checked disable succeeds.
+
 ## Motor protocols
 
 `<linkerbot/arm/motor_protocol.hpp>` exposes frame builders and decoders in
 `linkerbot::arm::protocol`. Builders return `can::Message` values without
 opening an adapter or sending anything. Use the existing device session for
 transmission and route frames to the matching motor before decoding.
+
+`ArmState::routes()` supplies the matching route rules, including wrist
+Flash replies. `identify(side, check)` accepts a read-only probe callback
+and returns verified motor IDs alongside any incomplete or conflicting
+evidence. Never select a model on proximal A7/P7 replies alone. The Python
+adapter uses the same layout, discovery rules and drive mode values.
 
 | Drive | CAN address | Commands and feedback |
 | --- | --- | --- |
@@ -137,13 +246,28 @@ transforms. Link Pinocchio in that application only.
 
 `forward` returns a transform in metres with a row-major rotation matrix.
 `jacobian` returns TCP columns in LOCAL_WORLD_ALIGNED coordinates.
-`inverse` runs bounded damped least squares, returning no result on failure.
+`inverse` runs bounded damped least squares. For difficult poses it retries
+from the original seed using a projected dogleg and bounded quasi-Newton
+steps. It returns no result if the requested tolerance cannot be met.
 `CartesianLine::next` samples XYZ translation and shortest-arc rotation;
-angles are RX, RY, RZ with rotation Rx × Ry × Rz. Seed each inverse solve
-with the previous solution. Reject failed solves before submitting a plan.
+angles are RX, RY, RZ with rotation Rx × Ry × Rz. `next_joints` seeds each
+solve with the previous solution and leaves the seed intact on failure.
+Even a stationary line requires a finite, in-bounds seed of the right size.
+`sample_joints` works on a private cursor, returns an empty path on
+cancellation and throws if a solve fails. No partial path is published.
+The optional fallback must return in-bounds joints that reach the pose
+within tolerance. Validate the entire plan before submitting any motion.
 
-The Python SDK keeps Pinocchio for URDF loading and custom models, plus
-SciPy dogbox/SLSQP for difficult IK targets. The extension reuses the
-calibrated Pinocchio model for built-in seven-axis arms. Without Eigen,
-joint trajectories remain available and Python handles FK, IK and MoveL
-interpolation. Python retains cancellation and the bounded MoveL retry policy.
+Use `plan_cartesian` with the chain, its joint bounds and a speed profile
+to retime and solve the complete line in one call. Cancellation discards
+the result. A joint ramp stays lazy; a Cartesian line is capped at 100,000
+samples. `ArmPath::preflight` checks motor order and representability before
+the cycle can sample a path. Pass a `shared_ptr<const planning::LinearPlan>`
+to play a completed plan without copying its rows. Keep it immutable during
+playback and drain cycle events.
+
+The Python SDK uses Pinocchio to load URDFs and calibrate the chain.
+Standard seven-axis arms run FK, IK and Cartesian sampling in C++.
+Python retains SciPy as a last resort for poses not solved natively and
+supports custom models. Without Eigen, the C++ joint
+trajectory API remains available.

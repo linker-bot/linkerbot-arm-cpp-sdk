@@ -10,22 +10,25 @@
 
 namespace linkerbot::arm {
     namespace {
-        constexpr uint32_t kMaster = 0xfd;
         constexpr uint8_t kAllJoints = 0x7f;
 
-        uint8_t first_motor(Side side) {
-            if (side == Side::kLeft)
-                return 61;
-            if (side == Side::kRight)
-                return 51;
-            throw can::ValidationError("Invalid A7 Lite side");
-        }
     } // namespace
+
+    uint8_t first_motor(Side side) {
+        if (side == Side::kLeft) return 61;
+        if (side == Side::kRight) return 51;
+        throw can::ValidationError("Invalid arm side");
+    }
 
     A7LiteState::A7LiteState(Side side) : first_id_(first_motor(side)) {}
 
     A7LiteState::Frames A7LiteState::encode_positions(const Angles &angles,
                                                      const Limits &limits) const {
+        return encode_targets(angles, limits, {});
+    }
+
+    A7LiteState::Frames A7LiteState::encode_targets(const Angles &angles, const Limits &limits,
+                                                   const MitTargets &mit) const {
         static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
         Frames frames;
         for (size_t i = 0; i < frames.size(); ++i) {
@@ -36,7 +39,15 @@ namespace linkerbot::arm {
             if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max() ||
                 !(lo <= value && value <= hi))
                 throw can::ValidationError("Invalid A7 Lite joint position or limit");
-            frames[i] = protocol::lite_register(first_id_ + i, 0x7016, protocol::float_word(value));
+            if (!mit[i]) {
+                frames[i] = protocol::lite_register(first_id_ + i, protocol::lite::position, protocol::float_word(value));
+                continue;
+            }
+            const auto [velocity, kp, kd, torque] = *mit[i];
+            if (!(std::abs(value) <= 12.57 && std::abs(velocity) <= 33 && kp >= 0 &&
+                  kp <= 500 && kd >= 0 && kd <= 5 && std::abs(torque) <= 14))
+                throw can::ValidationError("Invalid A7 Lite MIT target");
+            frames[i] = protocol::mit(first_id_ + i, value, velocity, kp, kd, torque);
         }
         return frames;
     }
@@ -44,28 +55,23 @@ namespace linkerbot::arm {
     A7LiteState::Frames A7LiteState::report_off_queries() const {
         Frames frames;
         for (size_t i = 0; i < frames.size(); ++i)
-            frames[i] = protocol::lite_command(first_id_ + i, 24);
+            frames[i] = protocol::lite_command(first_id_ + i, protocol::lite::report_off);
         return frames;
     }
 
-    std::optional<A7LiteFeedback> A7LiteState::consume(const can::Message &frame,
-                                                       double received_at_s) {
+    std::optional<A7LiteFeedback> A7LiteState::decode(const can::Message &frame,
+                                                      double received_at_s) {
         const auto type = frame.id >> 24;
         const auto id = static_cast<uint8_t>(frame.id >> 8);
-        const bool master = (frame.id & 0xff) == kMaster;
+        const bool master = (frame.id & 0xff) == protocol::lite::master_id;
         if (!frame.is_extended || frame.is_fd || frame.is_brs || frame.dlc != 8 ||
             frame.format == can::FrameFormat::kFd || !frame.is_rx.value_or(true) ||
-            !std::isfinite(received_at_s) || id < first_id_ || id >= first_id_ + 7 ||
-            !((type == 2 && master) || type == 24))
+            !std::isfinite(received_at_s) ||
+            !((type == 2 && master) || type == protocol::lite::report_off))
             return std::nullopt;
 
-        const size_t index = id - first_id_;
         const auto word = [&](size_t i) { return (frame.data[i] << 8) | frame.data[i + 1]; };
-        std::lock_guard lock(mutex_);
-        auto &sample = latest_[index];
-        if (sample.motor_id && received_at_s < sample.received_at_s)
-            return std::nullopt;
-
+        A7LiteFeedback sample;
         sample.motor_id = id;
         sample.drive_state = (frame.id >> 22) & 3;
         sample.fault = (frame.id >> 16) & 63;
@@ -77,6 +83,21 @@ namespace linkerbot::arm {
         sample.velocity = word(2) / 65535.0 * 66.0 - 33.0;
         sample.torque = word(4) / 65535.0 * 28.0 - 14.0;
         sample.temperature = word(6) / 10.0;
+        return sample;
+    }
+
+    std::optional<A7LiteFeedback> A7LiteState::consume(const can::Message &frame,
+                                                       double received_at_s) {
+        auto sample = decode(frame, received_at_s);
+        if (!sample || sample->motor_id < first_id_ || sample->motor_id >= first_id_ + 7)
+            return std::nullopt;
+        const size_t index = sample->motor_id - first_id_;
+        std::lock_guard lock(mutex_);
+        auto &previous = latest_[index];
+        if (previous.motor_id && received_at_s < previous.received_at_s)
+            return std::nullopt;
+        sample->type2_count += previous.type2_count;
+        previous = *sample;
         if (!complete_.sequence || received_at_s > complete_.joints[index].received_at_s)
             pending_ |= 1u << index;
         publish_if_complete();

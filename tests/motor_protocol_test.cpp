@@ -21,7 +21,12 @@ namespace {
               "unexpected classic CAN payload");
     }
 
-    void v1() {
+    void test_v1() {
+        const auto velocity_range = v1_range(1, -2, 2);
+        check(velocity_range && velocity_range->first == -2 && velocity_range->second == 4. / 4095.,
+              "12-bit velocity range");
+        check(!v1_range(0, 2, -2) && !v1_range(1, -2, std::numeric_limits<double>::infinity()),
+              "invalid packed calibration");
         auto position = write(51, 0x0a, float_word(-1.25));
         check(position.id == 51 && !position.is_extended, "unexpected V1 address");
         payload(position, {0x0a, 0, 0, 0xa0, 0xbf});
@@ -37,7 +42,7 @@ namespace {
         check(!v1_feedback(input, calibration), "V1 accepted a transmit echo");
     }
 
-    void p7() {
+    void test_p7() {
         payload(ptm(66, 0, 0, 15, 4, 0), {0x80, 0, 0x80, 0, 0xf6, 0x14, 0x88, 0});
         payload(p7_state(66, 0xfa), {255, 255, 255, 255, 255, 255, 255, 0xfa});
         auto reply = probe(Drive::P7V2, 66);
@@ -56,7 +61,7 @@ namespace {
         check(!p7_feedback(reply), "P7 invalid status accepted");
     }
 
-    void h75() {
+    void test_h75() {
         const H75Scale scale(50, 3000, 22, 2);
         const auto pi = std::acos(-1.0);
         check(scale.position(-pi) == Word{0xe7, 0, 0, 0}, "H75 negative position");
@@ -74,7 +79,7 @@ namespace {
         check(iq24(-1.5 / 16777216) == iq24(-2.5 / 16777216), "IQ24 ties must round to even");
     }
 
-    void lite() {
+    void test_lite() {
         const auto hold = mit(61, 0, 0, 0, 0, 0);
         check(hold.id == 0x017fff3d && hold.is_extended, "Lite torque ID");
         payload(hold, {0x7f, 0xff, 0x7f, 0xff, 0, 0, 0, 0});
@@ -96,8 +101,8 @@ namespace {
 } // namespace
 
 int main() {
-    v1();
-    p7();
-    h75();
-    lite();
+    test_v1();
+    test_p7();
+    test_h75();
+    test_lite();
 }
