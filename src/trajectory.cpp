@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace linkerbot::arm::planning {
@@ -41,8 +43,56 @@ namespace linkerbot::arm::planning {
         const double ramp = std::sqrt(distance) / std::sqrt(acceleration);
         const double duration = speed / acceleration >= ramp ? 2 * ramp
                                                             : distance / speed + speed / acceleration;
-        positive(duration);
+        if (!(duration > 0 && std::isfinite(duration)))
+            throw std::invalid_argument("Trajectory duration must be finite");
         return duration;
+    }
+
+    double joint_duration(const Joints &start, const Joints &goal, const Joints &speeds,
+                          const Joints &accelerations) {
+        if (goal.size() != start.size() || speeds.size() != start.size() ||
+            accelerations.size() != start.size())
+            throw std::invalid_argument("Motion state and parameter counts must match the joint count");
+        double duration = 0;
+        for (size_t i = 0; i < start.size(); ++i) {
+            if (!std::isfinite(start[i]) || !std::isfinite(goal[i]))
+                throw std::invalid_argument("Joint " + std::to_string(i + 1) +
+                                            " motion position must be finite");
+            try {
+                duration = std::max(duration, trapezoidal_duration(
+                    std::abs(goal[i] - start[i]), speeds[i], accelerations[i]));
+            } catch (const std::invalid_argument &error) {
+                throw std::invalid_argument("Joint " + std::to_string(i + 1) + ": " + error.what());
+            }
+        }
+        return duration;
+    }
+
+    std::pair<Joints, Joints> limit_stream_target(
+        const Joints &previous, const Joints &velocity, const Joints &target,
+        const Joints &speeds, const Joints &accelerations, double elapsed) {
+        const auto size = previous.size();
+        for (const auto *row : {&previous, &velocity, &target, &speeds, &accelerations})
+            check(*row, size);
+        positive(elapsed);
+        Joints positions(previous), velocities(velocity);
+        for (size_t i = 0; i < size; ++i) {
+            const double error = target[i] - previous[i];
+            if (error == 0 && velocity[i] == 0) continue;
+            positive(accelerations[i]);
+            if (speeds[i] < 0)
+                throw std::invalid_argument("Negative stream velocity limit");
+            const auto change = accelerations[i] * elapsed;
+            const auto braking = std::sqrt(change * change + 2 * accelerations[i] * std::abs(error)) - change;
+            const auto desired = std::copysign(
+                std::min({speeds[i], braking, std::abs(error) / elapsed}), error);
+            const auto next = std::clamp(desired, velocity[i] - change, velocity[i] + change);
+            positions[i] += next * elapsed;
+            velocities[i] = (positions[i] - previous[i]) / elapsed;
+            if (!std::isfinite(braking) || !std::isfinite(positions[i]) || !std::isfinite(velocities[i]))
+                throw std::invalid_argument("Stream profile exceeds numeric range");
+        }
+        return {std::move(positions), std::move(velocities)};
     }
 
     Trapezoid::Trapezoid(double distance, double speed, double acceleration)
@@ -86,19 +136,33 @@ namespace linkerbot::arm::planning {
             throw std::invalid_argument("CSP joint motion duration must be finite");
     }
 
+    namespace {
+        double progress_at(double time, double distance, double ramp, double peak, double cruise,
+                           double acceleration, double deceleration, double duration) {
+            if (!std::isfinite(time) || time < 0)
+                throw std::invalid_argument("Invalid trajectory time");
+            if (distance < 1e-12 || time >= duration)
+                return 1;
+            double position;
+            if (time <= ramp)
+                position = acceleration * time * time / 2;
+            else if (time <= ramp + cruise)
+                position = peak * (time - ramp / 2);
+            else
+                position = distance - deceleration * (duration - time) * (duration - time) / 2;
+            return std::clamp(position / distance, 0.0, 1.0);
+        }
+    } // namespace
+
+    double Trapezoid::symmetric_progress(double time, double ramp, double peak, double cruise,
+                                         double acceleration, double distance) {
+        return progress_at(time, distance, ramp, peak, cruise, acceleration, acceleration,
+                           2 * ramp + cruise);
+    }
+
     double Trapezoid::progress(double time) const {
-        if (!std::isfinite(time) || time < 0)
-            throw std::invalid_argument("Invalid trajectory time");
-        if (time >= duration_)
-            return 1;
-        double distance;
-        if (time <= ramp_)
-            distance = acceleration_ * time * time / 2;
-        else if (time <= ramp_ + cruise_)
-            distance = peak_ * (time - ramp_ / 2);
-        else
-            distance = distance_ - deceleration_ * (duration_ - time) * (duration_ - time) / 2;
-        return std::clamp(distance / distance_, 0.0, 1.0);
+        return progress_at(time, distance_, ramp_, peak_, cruise_, acceleration_, deceleration_,
+                           duration_);
     }
 
     JointTrajectory::JointTrajectory(Joints start, Joints goal, double period)
@@ -205,5 +269,83 @@ namespace linkerbot::arm::planning {
             }
         }
         return scale;
+    }
+
+
+    std::optional<LinearPlan> plan_linear(
+        const Joints &start, double distance, double angle, const LineRates &requested,
+        const Profiles &limits, double period, const SampleLine &sample,
+        const std::function<bool()> &cancelled) {
+        constexpr size_t capacity = 100000;
+        positive(period);
+        check(start, start.size());
+        const auto duration = std::max(
+            trapezoidal_duration(distance, requested.velocity, requested.acceleration),
+            trapezoidal_duration(angle, requested.angular_velocity, requested.angular_acceleration));
+        constexpr char too_long[] = "MoveL exceeds the 100000-waypoint planning capacity; no targets sent";
+        double scale = 1;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (cancelled && cancelled())
+                return {};
+            if (!std::isfinite(duration * scale) || duration * scale / period > capacity)
+                throw std::invalid_argument(too_long);
+            const auto squared = scale * scale;
+            const LineRates rates{requested.velocity / scale, requested.acceleration / squared,
+                                  requested.angular_velocity / scale, requested.angular_acceleration / squared};
+            const auto tolerance = std::clamp(std::min(rates.acceleration, rates.angular_acceleration)
+                                              * (period * period) * 1e-4, 1e-12, 1e-8);
+            auto points = sample(rates, tolerance);
+            if (points.empty() || (cancelled && cancelled()))
+                return {};
+            if (points.size() > capacity)
+                throw std::invalid_argument(too_long);
+            auto measured = peaks(start, points, period);
+            const double ratio = required_scale(measured, limits);
+            if (ratio <= 1 + 1e-8) {
+                const auto time = (points.size() + 1) * period;
+                return LinearPlan{std::move(points), std::move(measured), scale, time,
+                                  std::min(rates.velocity, std::sqrt(distance * rates.acceleration)),
+                                  std::min(rates.angular_velocity, std::sqrt(angle * rates.angular_acceleration))};
+            }
+            if (!std::isfinite(ratio))
+                break;
+            scale *= std::max(1.02, ratio * 1.02);
+        }
+        throw std::invalid_argument(
+            "MoveL cannot satisfy joint velocity/acceleration/deceleration limits; no targets sent");
+    }
+
+    void ProfileChange::apply(const std::function<void()> &set_velocity,
+                              const std::function<void()> &set_acceleration,
+                              const std::function<bool()> &cancelled) {
+        velocity = true;
+        set_velocity();
+        if (cancelled && cancelled())
+            return;
+        acceleration = true;
+        set_acceleration();
+    }
+
+    void ProfileChange::restore(const std::function<void()> &set_velocity,
+                                const std::function<void()> &set_acceleration,
+                                const std::function<void()> &set_braking) const {
+        std::exception_ptr first;
+        auto attempt = [&](const auto &write) {
+            try {
+                write();
+            } catch (...) {
+                if (!first)
+                    first = std::current_exception();
+            }
+        };
+        if (velocity)
+            attempt(set_velocity);
+        if (acceleration) {
+            attempt(set_acceleration);
+            if (set_braking)
+                attempt(set_braking);
+        }
+        if (first)
+            std::rethrow_exception(first);
     }
 } // namespace linkerbot::arm::planning

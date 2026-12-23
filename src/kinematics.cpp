@@ -12,6 +12,7 @@ namespace linkerbot::arm::planning {
         using Vec = Eigen::Vector3d;
         using Mat = Eigen::Matrix3d;
         using Quaternion = Eigen::Quaterniond;
+        using Residual = Eigen::Matrix<double, 6, 1>;
         using Jacobian = Eigen::Matrix<double, 6, Eigen::Dynamic>;
         using RowMatrix = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
 
@@ -58,6 +59,13 @@ namespace linkerbot::arm::planning {
 
     Pose transform_pose(const Transform &frame) {
         return euler(Eigen::Map<const Vec>(frame.translation.data()), matrix(frame));
+    }
+
+    std::pair<double, double> line_extent(const Pose &from, const Pose &to) {
+        const auto length = (xyz(to) - xyz(from)).norm();
+        if (!std::isfinite(length))
+            throw std::invalid_argument("Cartesian motion distance must be finite");
+        return {length, rotation(from).angularDistance(rotation(to))};
     }
 
     struct Kinematics::Chain {
@@ -134,32 +142,43 @@ namespace linkerbot::arm::planning {
         return result;
     }
 
-    std::optional<Joints> Kinematics::inverse(const Transform &target, const Joints &seed,
-                                              const JointBounds &bounds, double tolerance) const {
-        const auto n = seed.size();
-        if (n != chain_->axes.size() || n != bounds.size())
+    void Kinematics::validate_seed(const Joints &seed, const JointBounds &bounds, double tolerance,
+                                   bool require_in_bounds) const {
+        if (seed.size() != chain_->axes.size() || seed.size() != bounds.size())
             throw std::invalid_argument("Expected one angle and one bound per joint");
         if (!(tolerance > 0 && tolerance <= 1e-4))
             throw std::invalid_argument("IK tolerance must be in (0, 1e-4]");
+        for (size_t i = 0; i < seed.size(); ++i) {
+            const auto [lo, hi] = bounds[i];
+            if (!std::isfinite(seed[i]) || !(lo <= hi) ||
+                (require_in_bounds && (seed[i] < lo || seed[i] > hi)))
+                throw std::invalid_argument("Invalid seed or joint limits");
+        }
+    }
+
+    std::optional<Joints> Kinematics::inverse(const Transform &target, const Joints &seed,
+                                              const JointBounds &bounds, double tolerance) const {
+        validate_seed(seed, bounds, tolerance, false);
+        const auto n = seed.size();
         const Mat goal_rotation = matrix(target);
         const Vec goal = Eigen::Map<const Vec>(target.translation.data());
         Joints q(seed);
         Jacobian jac(6, n);
         Eigen::VectorXd grad(n);
-        for (size_t i = 0; i < n; ++i) {
-            const auto [lo, hi] = bounds[i];
-            if (!std::isfinite(q[i]) || !(lo <= hi))
-                throw std::invalid_argument("Invalid seed or joint limits");
-            q[i] = std::clamp(q[i], lo, hi);
-        }
-        for (unsigned iteration = 0; iteration < 100; ++iteration) {
+        for (size_t i = 0; i < n; ++i)
+            q[i] = std::clamp(q[i], bounds[i].first, bounds[i].second);
+        auto residual = [&](const Joints &angles, Jacobian *derivative) {
             Vec position;
             Mat r;
-            chain_->evaluate(q, position, r, &jac);
+            chain_->evaluate(angles, position, r, derivative);
             const Eigen::AngleAxisd delta(goal_rotation * r.transpose());
-            Eigen::Matrix<double, 6, 1> error;
+            Residual error;
             error.head<3>() = goal - position;
             error.tail<3>() = delta.axis() * delta.angle();
+            return error;
+        };
+        for (unsigned iteration = 0; iteration < 100; ++iteration) {
+            const auto error = residual(q, &jac);
             if (error.head<3>().norm() < tolerance && error.tail<3>().norm() < tolerance)
                 return q;
 
@@ -180,10 +199,142 @@ namespace linkerbot::arm::planning {
             normal.diagonal().array() += 1e-6;
             const Eigen::VectorXd step = grad + jac.transpose() * normal.ldlt().solve(error - jac * grad);
             if (!step.allFinite())
-                return std::nullopt;
+                break;
             for (size_t i = 0; i < n; ++i)
                 q[i] = std::clamp(q[i] + step[i], bounds[i].first, bounds[i].second);
         }
+
+        // DLS can stall at a limit because it keeps pushing a blocked joint.
+        // Restart at the original seed. Follow a dogleg from steepest descent
+        // to Gauss-Newton in a box clipped by the physical joint limits.
+        for (size_t i = 0; i < n; ++i)
+            q[i] = std::clamp(seed[i], bounds[i].first, bounds[i].second);
+        double radius = Eigen::Map<const Eigen::VectorXd>(q.data(), n).lpNorm<Eigen::Infinity>();
+        if (radius == 0)
+            radius = 1;
+        Joints trial(n);
+        for (unsigned iteration = 0; iteration < 100; ++iteration) {
+            const auto error = residual(q, &jac);
+            const double cost = error.squaredNorm();
+            if (cost < std::min(1e-22, tolerance * tolerance))
+                return q;
+            for (size_t i = 0; i < n; ++i) {
+                const double d = jac.col(i).dot(error);
+                if ((q[i] == bounds[i].first && d < 0) ||
+                    (q[i] == bounds[i].second && d > 0) || bounds[i].first == bounds[i].second)
+                    jac.col(i).setZero();
+            }
+            grad.noalias() = jac.transpose() * error;
+            const double slope = (jac * grad).squaredNorm();
+            if (!(slope > 0 && std::isfinite(slope)))
+                break;
+            Eigen::Matrix<double, 6, 6> normal = jac * jac.transpose();
+            normal.diagonal().array() += 1e-12;
+            const Eigen::VectorXd newton = jac.transpose() * normal.ldlt().solve(error);
+            if (!newton.allFinite())
+                break;
+            auto fraction = [&](const Eigen::VectorXd &start, const Eigen::VectorXd &dir) {
+                double factor = 1;
+                for (size_t i = 0; i < n; ++i) {
+                    if (dir[i] == 0)
+                        continue;
+                    const auto [lo, hi] = bounds[i];
+                    const auto end = dir[i] > 0 ? std::min(radius, hi - q[i])
+                                                : std::max(-radius, lo - q[i]);
+                    factor = std::min(factor, (end - start[i]) / dir[i]);
+                }
+                return std::max(0., factor);
+            };
+            Eigen::VectorXd step = grad * (grad.squaredNorm() / slope);
+            step *= fraction(Eigen::VectorXd::Zero(n), step);
+            const Eigen::VectorXd direction = newton - step;
+            step += fraction(step, direction) * direction;
+            const double size = step.lpNorm<Eigen::Infinity>();
+            const double predicted = cost - (error - jac * step).squaredNorm();
+            if (!(size > 0 && predicted > 0 && step.allFinite()))
+                break;
+            for (size_t i = 0; i < n; ++i) {
+                const auto [lo, hi] = bounds[i];
+                trial[i] = std::clamp(q[i] + step[i], lo, hi);
+                if (step[i] < 0 && trial[i] - lo < 1e-14)
+                    trial[i] = lo;
+                if (step[i] > 0 && hi - trial[i] < 1e-14)
+                    trial[i] = hi;
+            }
+            const double next = residual(trial, nullptr).squaredNorm();
+            const double ratio = (cost - next) / predicted;
+            if (ratio < 0.25)
+                radius = 0.25 * size;
+            else if (ratio > 0.75 && size >= (1. - 1e-14) * radius)
+                radius *= 2;
+            if (next < cost)
+                q.swap(trial);
+        }
+        if (residual(q, nullptr).norm() < tolerance)
+            return q;
+
+        // A nearly singular Jacobian can drive the Gauss-Newton step into
+        // a different local minimum. Restart from the seed with bounded BFGS.
+        const auto retry_bfgs = [&](bool project_bounds) {
+            for (size_t i = 0; i < n; ++i)
+                q[i] = std::clamp(seed[i], bounds[i].first, bounds[i].second);
+            Eigen::MatrixXd h = Eigen::MatrixXd::Identity(n, n);
+            Residual error = residual(q, &jac);
+            grad.noalias() = jac.transpose() * error;
+            for (unsigned iteration = 0; iteration < 100; ++iteration) {
+                const double cost = error.squaredNorm();
+                if (cost < std::min(1e-22, tolerance * tolerance))
+                    return true;
+                Eigen::VectorXd step(n);
+                if (project_bounds) {
+                    const auto blocked = [&](size_t i) {
+                        return (q[i] == bounds[i].first && grad[i] <= 0) ||
+                               (q[i] == bounds[i].second && grad[i] >= 0);
+                    };
+                    Eigen::VectorXd free_grad = grad;
+                    for (size_t i = 0; i < n; ++i)
+                        if (blocked(i))
+                            free_grad[i] = 0;
+                    step.noalias() = h * free_grad;
+                    for (size_t i = 0; i < n; ++i)
+                        if (blocked(i))
+                            step[i] = 0;
+                } else {
+                    step.noalias() = h * grad;
+                }
+                Eigen::VectorXd delta(n);
+                bool accepted = false;
+                for (double scale = 1; scale >= 1e-10; scale *= .5) {
+                    for (size_t i = 0; i < n; ++i) {
+                        trial[i] = std::clamp(q[i] + scale * step[i], bounds[i].first, bounds[i].second);
+                        delta[i] = trial[i] - q[i];
+                    }
+                    const auto gain = grad.dot(delta);
+                    if (gain > 0 && residual(trial, nullptr).squaredNorm() <= cost - 2e-4 * gain) {
+                        accepted = true;
+                        break;
+                    }
+                }
+                if (!accepted)
+                    break;
+                q.swap(trial);
+                error = residual(q, &jac);
+                const Eigen::VectorXd next = jac.transpose() * error;
+                const Eigen::VectorXd y = grad - next;
+                grad = next;
+                const double curvature = delta.dot(y);
+                if (curvature > 1e-18) {
+                    const Eigen::VectorXd hy = h * y;
+                    h += ((1 + y.dot(hy) / curvature) * delta * delta.transpose() -
+                          hy * delta.transpose() - delta * hy.transpose()) / curvature;
+                }
+            }
+            return error.norm() < tolerance;
+        };
+        // Preserve the original path first. If it stalls at a limit, retry
+        // without letting blocked joints steer the remaining search direction.
+        if (retry_bfgs(false) || retry_bfgs(true))
+            return q;
         return std::nullopt;
     }
 
@@ -213,10 +364,84 @@ namespace linkerbot::arm::planning {
             done_ = true;
             return to_;
         }
-        const Vec p = xyz(from_) + translation_.progress(time_) * (xyz(to_) - xyz(from_));
+        return interpolate(translation_.progress(time_), rotation_.progress(time_));
+    }
+
+    Pose CartesianLine::interpolate(double linear, double angular) const {
+        if (!(linear >= 0 && linear <= 1 && angular >= 0 && angular <= 1))
+            throw std::invalid_argument("Cartesian progress must be between zero and one");
+        const Vec p = xyz(from_) + linear * (xyz(to_) - xyz(from_));
         const auto a = rotation(from_), b = rotation(to_);
         if (a.angularDistance(b) <= 1e-9)
             return Pose{p.x(), p.y(), p.z(), from_[3], from_[4], from_[5]};
-        return euler(p, a.slerp(rotation_.progress(time_), b).toRotationMatrix());
+        return euler(p, a.slerp(angular, b).toRotationMatrix());
+    }
+
+    std::optional<std::pair<Pose, Joints>> CartesianLine::next_joints(
+        const Kinematics &chain, Joints &seed, const JointBounds &bounds, double tolerance) {
+        // A stationary path returns the seed itself, not a clamped IK solution.
+        if (!done_ && duration_ == 0)
+            chain.validate_seed(seed, bounds, tolerance, true);
+        const auto pose = next();
+        if (!pose)
+            return std::nullopt;
+        if (duration_ == 0)
+            return std::pair{*pose, seed};
+        auto solved = chain.inverse(pose_transform(*pose), seed, bounds, tolerance);
+        if (!solved)
+            return std::pair{*pose, Joints{}};
+        seed = *solved;
+        return std::pair{*pose, std::move(*solved)};
+    }
+
+    std::vector<Joints> CartesianLine::sample_joints(
+        const Kinematics &chain, Joints seed, const JointBounds &bounds, double tolerance,
+        const std::function<bool()> &cancelled, const Fallback &fallback) const {
+        auto cursor = *this;
+        std::vector<Joints> result;
+        while (!cursor.done_) {
+            if (cancelled && result.size() % 8 == 0 && cancelled())
+                return {};
+            if (result.size() == 100000)
+                throw std::invalid_argument("MoveL exceeds the 100000-waypoint planning capacity; no targets sent");
+            auto point = cursor.next_joints(chain, seed, bounds, tolerance);
+            if (point->second.empty()) {
+                if (cancelled && cancelled())
+                    return {};
+                const auto &pose = point->first;
+                if (!fallback)
+                    throw std::runtime_error("plan_move_l: IK failed to converge");
+                auto solved = fallback(pose, seed, tolerance);
+                if (solved.empty() || solved.size() != bounds.size())
+                    throw std::runtime_error("plan_move_l: IK failed to converge");
+                for (size_t i = 0; i < solved.size(); ++i)
+                    if (!std::isfinite(solved[i]) || solved[i] < bounds[i].first ||
+                        solved[i] > bounds[i].second)
+                        throw std::runtime_error("plan_move_l: invalid fallback joint");
+                const auto actual = chain.forward(solved);
+                if ((xyz(pose) - Eigen::Map<const Vec>(actual.translation.data())).norm() > tolerance ||
+                    rotation(pose).angularDistance(Quaternion(matrix(actual))) > tolerance)
+                    throw std::runtime_error("plan_move_l: IK fallback exceeds tolerance");
+                seed = std::move(solved);
+                point->second = seed;
+            }
+            result.push_back(std::move(point->second));
+        }
+        if (cancelled && cancelled())
+            return {};
+        return result;
+    }
+
+    std::optional<LinearPlan> plan_cartesian(
+        const Kinematics &chain, const JointBounds &bounds, const Joints &start,
+        const Pose &from, const Pose &to, const LineRates &rates, const Profiles &limits,
+        double period, const std::function<bool()> &cancelled, const CartesianLine::Fallback &fallback) {
+        const auto [distance, angle] = line_extent(from, to);
+        return plan_linear(start, distance, angle, rates, limits, period,
+            [&](const LineRates &r, double tolerance) {
+                CartesianLine line(from, to, r.velocity, r.acceleration,
+                                   r.angular_velocity, r.angular_acceleration, period);
+                return line.sample_joints(chain, start, bounds, tolerance, cancelled, fallback);
+            }, cancelled);
     }
 } // namespace linkerbot::arm::planning

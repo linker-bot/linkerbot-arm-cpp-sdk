@@ -49,6 +49,37 @@ int main() {
     const auto quarter = p7.point(49);
     check(std::abs(quarter[0] - 0.140625) < 1e-12 && std::abs(quarter[1] - 0.125) < 1e-12,
           "individual trapezoids");
+    unsigned attempts = 0;
+    auto sample = [&](const LineRates &rates, double tolerance) {
+        check(tolerance > 0 && tolerance <= 1e-8, "invalid IK tolerance");
+        ++attempts;
+        return std::vector<Joints>{{rates.velocity}};
+    };
+    const auto plan = plan_linear({0}, 1, 0, {1, 2, 1, 2},
+                                  {Joints{0.5}, Joints{}, Joints{}}, 1, sample);
+    check(attempts == 2 && plan && plan->scale > 2 && plan->measured[0][0] <= 0.5,
+          "bounded line did not re-solve");
+    check(!plan_linear({0}, 1, 0, {1, 2, 1, 2}, {}, 1, sample, [] { return true; }),
+          "cancelled plan published");
+    try {
+        (void)plan_linear({0}, 1, 0, {1e-9, 1, 1, 1}, {}, 0.01, sample);
+        throw std::runtime_error("unbounded line accepted");
+    } catch (const std::invalid_argument &) {}
+    check(attempts == 2, "cancelled or over-capacity plan reached IK");
+
+    ProfileChange change;
+    int restored = 0;
+    try {
+        change.apply([] {}, [] { throw std::runtime_error("partial write"); }, {});
+        throw std::logic_error("lost setup failure");
+    } catch (const std::runtime_error &) {}
+    try {
+        change.restore([&] { ++restored; throw std::runtime_error("restore failed"); },
+                       [&] { ++restored; }, [&] { ++restored; });
+        throw std::logic_error("lost restore failure");
+    } catch (const std::runtime_error &) {}
+    check(restored == 3, "one restore error suppressed the other rows");
+
     const auto reversal = peaks({0}, {{1}, {-2}}, 1);
     check(reversal == Profiles{Joints{3}, Joints{4}, Joints{4}}, "reversal must count both ramps");
     check(required_scale(reversal, {Joints{}, Joints{1}, Joints{4}}) == 2, "quadratic scaling");
