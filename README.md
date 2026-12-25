@@ -50,6 +50,11 @@ std::optional<linkerbot::arm::ArmSnapshot> sample(
 }
 ```
 
+`start_feedback_polling(joint_hz, current_hz, temperature_hz)` accepts rates
+in Hz; the existing single-argument `start_polling` still accepts seconds.
+`read_feedback(deadline)` waits for a fresh seven-axis snapshot. Use only
+one reader per device; the SDK owns the reader when using its motor adapters.
+
 `query` sends one motion scan instead of starting a periodic plan. A7 and P7
 proximal joints use three read-only V1 registers per scan, P7 wrists use
 0xFA, H75 requires combined 0x94 firmware, and A7 Lite uses the report-OFF
@@ -100,8 +105,12 @@ drive transition.
 * `configure_modes(modes, deadline)` checks for disabled drives before a
   mode write and verifies each change. H75 uses a common PP or CSP mode;
   A7 Lite can mix PP, CSP and MIT. A7 and P7 accept PP only.
-* `configure_p7_flash(axis, group, deadline)` is the only operation here
-  that writes Flash. Select wrist index 5 or 6 and `P7Flash::PTM` or
+* `maintain(axis, operation, deadline)` explicitly resets faults, saves
+  parameters or calibrates and saves zero on the four non-Pro models.
+  Select `protocol::Maintenance::ResetFault`, `SaveParameters` or
+  `CalibrateZero`. Stop the drive before calibration or a Lite reset.
+* `configure_p7_flash(axis, group, deadline)` writes wrist Flash when needed.
+  Select wrist index 5 or 6 and `P7Flash::PTM` or
   `P7Flash::CurrentLoop` explicitly. Matching words are left untouched.
   Changes require a disabled drive; allow time for a one-second save and
   readback. An interruption may leave partial changes: inspect the drive
