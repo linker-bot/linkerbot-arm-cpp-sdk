@@ -47,6 +47,18 @@ namespace linkerbot::arm {
                 throw can::ValidationError("Arm path requires preflight before dispatch");
             return encode(position(i));
         }
+        static void submit(std::shared_ptr<const ArmPath> path, transport::axis::AxisCycle &cycle,
+                           uint64_t key, double period, const transport::axis::Values &limits) {
+            if (!path) throw can::ValidationError("Missing arm trajectory");
+            cycle.stream_source(key, path->size(), [path](size_t i) { return (*path)(i); },
+                                period, limits);
+        }
+
+        static bool submit_owned(const std::shared_ptr<const ArmPath> &path, planning::MotionClock &clock,
+                                 const std::shared_ptr<transport::axis::AxisCycle> &cycle,
+                                 uint64_t key, double period, const transport::axis::Values &limits) {
+            return clock.submit_stream(cycle, key, [&] { submit(path, *cycle, key, period, limits); });
+        }
 
       private:
         [[nodiscard]] const Points &points() const {

@@ -61,6 +61,34 @@ namespace linkerbot::arm::planning {
         return euler(Eigen::Map<const Vec>(frame.translation.data()), matrix(frame));
     }
 
+    std::pair<Transform, Transform> calibration_frames(
+        const std::array<double, 3> &tcp_offset,
+        const std::optional<std::array<double, 3>> &maestro_origin) {
+        const Vec tcp = Eigen::Map<const Vec>(tcp_offset.data());
+        Vec translation = Vec::Zero();
+        Mat world = Mat::Identity();
+        if (maestro_origin) {
+            world << 0., -1., 0., 1., 0., 0., 0., 0., 1.;
+            translation = -world * Eigen::Map<const Vec>(maestro_origin->data());
+        }
+        if (!tcp.allFinite() || !translation.allFinite())
+            throw std::invalid_argument("Expected a finite rigid transform");
+        return {transform(translation, world), transform(tcp, world.transpose())};
+    }
+
+    void validate_joint_bounds(const JointBounds &bounds, size_t joint_count) {
+        if (bounds.size() != joint_count)
+            throw std::invalid_argument("Expected one bound per joint");
+        for (const auto &[lower, upper] : bounds)
+            if (!(lower <= upper))
+                throw std::invalid_argument("Lower joint limit must not exceed upper limit");
+    }
+
+    bool poses_close(const Pose &a, const Pose &b, double position_tolerance, double rotation_tolerance) {
+        const auto [distance, angle] = line_extent(a, b);
+        return distance < position_tolerance && angle < rotation_tolerance;
+    }
+
     std::pair<double, double> line_extent(const Pose &from, const Pose &to) {
         const auto length = (xyz(to) - xyz(from)).norm();
         if (!std::isfinite(length))
@@ -162,11 +190,14 @@ namespace linkerbot::arm::planning {
         const auto n = seed.size();
         const Mat goal_rotation = matrix(target);
         const Vec goal = Eigen::Map<const Vec>(target.translation.data());
-        Joints q(seed);
+        Joints q(n);
         Jacobian jac(6, n);
         Eigen::VectorXd grad(n);
-        for (size_t i = 0; i < n; ++i)
-            q[i] = std::clamp(q[i], bounds[i].first, bounds[i].second);
+        const auto restart = [&] {
+            for (size_t i = 0; i < n; ++i)
+                q[i] = std::clamp(seed[i], bounds[i].first, bounds[i].second);
+        };
+        restart();
         auto residual = [&](const Joints &angles, Jacobian *derivative) {
             Vec position;
             Mat r;
@@ -177,42 +208,63 @@ namespace linkerbot::arm::planning {
             error.tail<3>() = delta.axis() * delta.angle();
             return error;
         };
-        for (unsigned iteration = 0; iteration < 100; ++iteration) {
-            const auto error = residual(q, &jac);
-            if (error.head<3>().norm() < tolerance && error.tail<3>().norm() < tolerance)
-                return q;
+        // On the usual path, avoid joint stops in the null space. A final
+        // projected retry uses the same factorization but adapts the damping
+        // instead of allowing a blocked joint to dominate near singularities.
+        Joints trial(n);
+        const auto damped = [&](bool projected) {
+            double damping = projected ? 1e-4 : 1e-6;
+            for (unsigned iteration = 0; iteration < 100; ++iteration) {
+                const auto error = residual(q, &jac);
+                if (error.head<3>().norm() < tolerance && error.tail<3>().norm() < tolerance)
+                    return true;
 
-            // Damped right inverse with null-space joint-limit avoidance.
-            // dq = J+ e + (I - J+ J) g. Solve once instead of forming an inverse.
-            grad.setZero();
-            for (size_t i = 0; i < n; ++i) {
-                const auto [lo, hi] = bounds[i];
-                const auto margin = 0.05 * (hi - lo);
-                if (!(margin > 0 && std::isfinite(margin)))
-                    continue;
-                if (q[i] - lo < margin)
-                    grad[i] = 0.5 * (margin - (q[i] - lo)) / margin;
-                if (hi - q[i] < margin)
-                    grad[i] -= 0.5 * (margin - (hi - q[i])) / margin;
+                // Damped right inverse with null-space joint-limit avoidance.
+                // dq = J+ e + (I - J+ J) g. Solve once instead of forming an inverse.
+                grad.setZero();
+                for (size_t i = 0; i < n; ++i) {
+                    const auto [lo, hi] = bounds[i];
+                    if (projected) {
+                        const auto slope = jac.col(i).dot(error);
+                        if ((q[i] == lo && slope <= 0) || (q[i] == hi && slope >= 0))
+                            jac.col(i).setZero();
+                        continue;
+                    }
+                    const auto margin = 0.05 * (hi - lo);
+                    if (!(margin > 0 && std::isfinite(margin)))
+                        continue;
+                    if (q[i] - lo < margin)
+                        grad[i] = 0.5 * (margin - (q[i] - lo)) / margin;
+                    if (hi - q[i] < margin)
+                        grad[i] -= 0.5 * (margin - (hi - q[i])) / margin;
+                }
+                Eigen::Matrix<double, 6, 6> normal = jac * jac.transpose();
+                normal.diagonal().array() += damping;
+                const Eigen::VectorXd step = grad + jac.transpose() * normal.ldlt().solve(error - jac * grad);
+                if (!step.allFinite())
+                    break;
+                for (size_t i = 0; i < n; ++i)
+                    trial[i] = std::clamp(q[i] + step[i], bounds[i].first, bounds[i].second);
+                if (!projected || residual(trial, nullptr).squaredNorm() < error.squaredNorm()) {
+                    q.swap(trial);
+                    if (projected)
+                        damping = std::max(1e-12, damping * .25);
+                } else {
+                    if (damping >= 1e10) break;
+                    damping *= 4.;
+                }
             }
-            Eigen::Matrix<double, 6, 6> normal = jac * jac.transpose();
-            normal.diagonal().array() += 1e-6;
-            const Eigen::VectorXd step = grad + jac.transpose() * normal.ldlt().solve(error - jac * grad);
-            if (!step.allFinite())
-                break;
-            for (size_t i = 0; i < n; ++i)
-                q[i] = std::clamp(q[i] + step[i], bounds[i].first, bounds[i].second);
-        }
+            return false;
+        };
+        if (damped(false)) return q;
 
         // DLS can stall at a limit because it keeps pushing a blocked joint.
         // Restart at the original seed. Follow a dogleg from steepest descent
         // to Gauss-Newton in a box clipped by the physical joint limits.
-        for (size_t i = 0; i < n; ++i)
-            q[i] = std::clamp(seed[i], bounds[i].first, bounds[i].second);
+        restart();
         double radius = Eigen::Map<const Eigen::VectorXd>(q.data(), n).lpNorm<Eigen::Infinity>();
         if (radius == 0)
             radius = 1;
-        Joints trial(n);
         for (unsigned iteration = 0; iteration < 100; ++iteration) {
             const auto error = residual(q, &jac);
             const double cost = error.squaredNorm();
@@ -276,8 +328,7 @@ namespace linkerbot::arm::planning {
         // A nearly singular Jacobian can drive the Gauss-Newton step into
         // a different local minimum. Restart from the seed with bounded BFGS.
         const auto retry_bfgs = [&](bool project_bounds) {
-            for (size_t i = 0; i < n; ++i)
-                q[i] = std::clamp(seed[i], bounds[i].first, bounds[i].second);
+            restart();
             Eigen::MatrixXd h = Eigen::MatrixXd::Identity(n, n);
             Residual error = residual(q, &jac);
             grad.noalias() = jac.transpose() * error;
@@ -335,6 +386,19 @@ namespace linkerbot::arm::planning {
         // without letting blocked joints steer the remaining search direction.
         if (retry_bfgs(false) || retry_bfgs(true))
             return q;
+        restart();
+        if (damped(true)) return q;
+        // A seed exactly on a stop can pin the chain on the wrong side of
+        // a singularity. Change only the initial guess, never the bounds.
+        restart();
+        bool at_stop = false;
+        for (size_t i = 0; i < n; ++i) {
+            const auto [lo, hi] = bounds[i];
+            if (!(lo < hi && std::isfinite(hi - lo))) continue;
+            at_stop |= (q[i] == lo || q[i] == hi);
+            q[i] += .25 * (lo + .5 * (hi - lo) - q[i]);
+        }
+        if (at_stop && damped(true)) return q;
         return std::nullopt;
     }
 

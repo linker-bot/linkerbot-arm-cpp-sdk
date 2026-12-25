@@ -14,6 +14,20 @@ namespace {
 }
 
 int main() {
+    const std::array<double, 3> tool{.1, -.2, .3}, j2{.4, .5, .6};
+    const auto [base, tcp] = calibration_frames(tool, j2);
+    near(base.translation[0], .5);
+    near(base.translation[1], -.4);
+    near(base.translation[2], -.6);
+    near(base.rotation[1], -1);
+    near(tcp.rotation[1], 1);
+    near(tcp.translation[1], -.2);
+    validate_joint_bounds({{0., 0.}, {-INFINITY, INFINITY}}, 2);
+    try {
+        validate_joint_bounds({{0., std::numeric_limits<double>::quiet_NaN()}}, 1);
+        throw std::runtime_error("NaN limit accepted");
+    } catch (const std::invalid_argument &) {
+    }
     // Two revolute Z joints a metre apart, with a one metre tool.
     const Kinematics chain({Twist{0, 0, 0, 0, 0, 1}, Twist{0, -1, 0, 0, 0, 1}},
                            pose_transform({2, 0, 0, 0, 0, 0}));

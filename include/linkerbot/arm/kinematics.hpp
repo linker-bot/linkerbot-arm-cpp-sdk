@@ -21,6 +21,14 @@ namespace linkerbot::arm::planning {
 
     Transform pose_transform(const Pose &pose);
     Pose transform_pose(const Transform &transform);
+    // Left-multiply the root and right-multiply the last link, respectively.
+    // Supplying the zero-pose J2 origin selects Maestro's coordinate frame.
+    [[nodiscard]] std::pair<Transform, Transform> calibration_frames(
+        const std::array<double, 3> &tcp_offset,
+        const std::optional<std::array<double, 3>> &maestro_origin = {});
+    void validate_joint_bounds(const JointBounds &bounds, size_t joint_count);
+    [[nodiscard]] bool poses_close(const Pose &a, const Pose &b,
+                                   double position_tolerance = 1e-3, double rotation_tolerance = 1e-2);
     // Cartesian distance in metres and shortest rotation angle in radians.
     [[nodiscard]] std::pair<double, double> line_extent(const Pose &from, const Pose &to);
 

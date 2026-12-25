@@ -1,4 +1,5 @@
 #include <linkerbot/arm/trajectory.hpp>
+#include <linkerbot/transport/axis_cycle.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,17 @@
 
 namespace linkerbot::arm::planning {
     namespace {
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point deadline(std::optional<double> seconds) {
+            if (!seconds) return Clock::time_point::max();
+            if (!std::isfinite(*seconds) || *seconds < 0)
+                throw std::invalid_argument("Duration must be finite and non-negative");
+            const auto now = Clock::now();
+            if (*seconds >= std::chrono::duration<double>(Clock::time_point::max() - now).count())
+                return Clock::time_point::max();
+            return now + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(*seconds));
+        }
+
         void positive(double x) {
             if (!(x > 0) || !std::isfinite(x))
                 throw std::invalid_argument("Trajectory rates and intervals must be finite and positive");
@@ -31,20 +43,210 @@ namespace linkerbot::arm::planning {
         }
     } // namespace
 
+    void MotionClock::start(std::optional<double> duration_s) {
+        std::lock_guard lock(mutex_);
+        if (reserved_) throw std::logic_error("A host trajectory is still active");
+        end_ = deadline(duration_s);
+        cancelled_.store(false);
+        changed_.notify_all();
+    }
+
+    void MotionClock::finish() {
+        std::lock_guard lock(mutex_);
+        point_.reset();
+        end_ = Clock::time_point::min();
+        changed_.notify_all();
+    }
+
+    bool MotionClock::reserve() {
+        std::lock_guard lock(mutex_);
+        if (reserved_ || Clock::now() < end_) return false;
+        reserved_ = true;
+        end_ = Clock::time_point::max();
+        cancelled_.store(false);
+        return true;
+    }
+
+    bool MotionClock::reserved() const {
+        std::lock_guard lock(mutex_);
+        return reserved_;
+    }
+
+    void MotionClock::handoff(double duration_s) {
+        std::lock_guard lock(mutex_);
+        if (!reserved_) throw std::logic_error("No motion reserved for point submission");
+        if (!cancelled() && !releasing_) point_ = deadline(duration_s);
+    }
+
+    void MotionClock::release() {
+        decltype(stream_) abandoned;
+        {
+            std::lock_guard lock(mutex_);
+            if (!reserved_ || releasing_) return;
+            releasing_ = true;
+            abandoned.swap(stream_);
+        }
+        // An adapter may fail before it receives its own admission result.
+        // The reservation stays in place until incomplete admission is revoked.
+        auto finish_release = [&] {
+            std::lock_guard lock(mutex_);
+            releasing_ = false;
+            reserved_ = false;
+            end_ = cancelled() ? Clock::time_point::min() : point_.value_or(Clock::time_point::min());
+            point_.reset();
+            changed_.notify_all();
+        };
+        try {
+            if (abandoned)
+                if (auto cycle = abandoned->first.lock())
+                    cycle->cancel_stream(abandoned->second);
+        } catch (...) {
+            finish_release();
+            throw;
+        }
+        finish_release();
+    }
+
+    bool MotionClock::submit_stream(const std::shared_ptr<transport::axis::AxisCycle> &cycle, uint64_t key,
+                                    const std::function<void()> &admit) {
+        if (!cycle) throw std::invalid_argument("Missing arm stream cycle");
+        std::lock_guard lock(mutex_);
+        if (!reserved_) throw std::logic_error("No motion reserved for stream submission");
+        if (cancelled() || releasing_) return false;
+        // Neither stop nor a stalled language adapter can observe an admitted
+        // path without its cancellation key. Admission only enqueues work.
+        admit();
+        stream_.emplace(cycle, key);
+        return true;
+    }
+
+    void MotionClock::track_stream(const std::shared_ptr<transport::axis::AxisCycle> &cycle, uint64_t key) {
+        if (!cycle) throw std::invalid_argument("Missing arm stream cycle");
+        {
+            std::lock_guard lock(mutex_);
+            if (!reserved_) throw std::logic_error("No motion reserved for stream submission");
+            if (!cancelled() && !releasing_) {
+                stream_.emplace(cycle, key);
+                return;
+            }
+        }
+        // The stop can arrive just as the owner submits the stream.
+        cycle->cancel_stream(key);
+    }
+
+    void MotionClock::clear_stream(uint64_t key) {
+        std::lock_guard lock(mutex_);
+        if (stream_ && stream_->second == key)
+            stream_.reset();
+    }
+
+    void MotionClock::request_cancel() {
+        decltype(stream_) stream;
+        {
+            std::lock_guard lock(mutex_);
+            cancelled_.store(true);
+            stream.swap(stream_);
+            changed_.notify_all();
+        }
+        if (stream) {
+            if (auto cycle = stream->first.lock())
+                cycle->cancel_stream(stream->second);
+        }
+    }
+
+    bool MotionClock::done() const {
+        std::lock_guard lock(mutex_);
+        return Clock::now() >= end_;
+    }
+
+    bool MotionClock::wait_done(std::optional<double> timeout_s) const {
+        const auto until = deadline(timeout_s);
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            const auto now = Clock::now();
+            if (now >= end_) return true;
+            if (now >= until) return false;
+            const auto next = std::min(end_, until);
+            if (next == Clock::time_point::max())
+                changed_.wait(lock);
+            else
+                changed_.wait_until(lock, next);
+        }
+    }
+
+    bool MotionClock::wait_released(double timeout_s) const {
+        const auto until = deadline(timeout_s);
+        std::unique_lock lock(mutex_);
+        return changed_.wait_until(lock, until, [&] { return !reserved_; });
+    }
+
+    void MotionClock::notify_delivery() {
+        std::lock_guard lock(mutex_);
+        delivery_ = true;
+        changed_.notify_all();
+    }
+
+    bool MotionClock::wait_cancelled(double timeout_s, bool wake_on_delivery) {
+        const auto until = deadline(timeout_s);
+        std::unique_lock lock(mutex_);
+        changed_.wait_until(lock, until, [&] { return cancelled() || (wake_on_delivery && delivery_); });
+        if (wake_on_delivery) delivery_ = false;
+        return cancelled();
+    }
+
+    bool valid_profile(const Joints &values, const Joints &maxima, std::optional<double> minimum) {
+        if (values.size() != maxima.size() || values.empty()) return false;
+        for (size_t i = 0; i < values.size(); ++i) {
+            const double value = values[i];
+            if (!std::isfinite(value) || !(value <= maxima[i]) ||
+                !(minimum ? value >= *minimum : value > 0))
+                return false;
+        }
+        return true;
+    }
+
+    std::optional<size_t> invalid_move_l_rate(const LineRates &requested) {
+        const auto values = requested.components();
+        constexpr auto maxima = move_l_maxima.components();
+        for (size_t i = 0; i < values.size(); ++i)
+            if (!(0 < values[i] && values[i] <= maxima[i])) return i;
+        return {};
+    }
+
+    Profiles constrain_profiles(Profiles host, const Profiles &drive) {
+        for (size_t i = 0; i < host.size(); ++i) {
+            check(drive[i], host[i].size());
+            for (size_t j = 0; j < host[i].size(); ++j) {
+                positive(host[i][j]);
+                positive(drive[i][j]);
+                host[i][j] = std::min(host[i][j], drive[i][j]);
+            }
+        }
+        return host;
+    }
+
+    bool csp_start_matches(const Joints &actual, const Joints &expected) {
+        return actual.size() == expected.size() &&
+               std::equal(actual.begin(), actual.end(), expected.begin(),
+                          [](double a, double b) { return std::abs(a - b) <= .01; });
+    }
+
     double trapezoidal_duration(double distance, double speed, double acceleration) {
         if (!std::isfinite(distance) || distance < 0)
-            throw std::invalid_argument("Trajectory distance must be finite and nonnegative");
+            throw std::invalid_argument("Motion distance must be finite and non-negative");
         if (distance < 1e-12)
             return 0;
-        positive(speed);
-        positive(acceleration);
+        if (!(speed > 0 && std::isfinite(speed) && acceleration > 0 && std::isfinite(acceleration)))
+            throw std::invalid_argument(
+                "Nonzero motion requires finite positive control velocity and acceleration; "
+                "set_velocities() and set_accelerations() before moving");
         // Preserve this order: even one ULP above a multiple of the period
         // would schedule an additional sample after ceil(duration / period).
         const double ramp = std::sqrt(distance) / std::sqrt(acceleration);
         const double duration = speed / acceleration >= ramp ? 2 * ramp
                                                             : distance / speed + speed / acceleration;
         if (!(duration > 0 && std::isfinite(duration)))
-            throw std::invalid_argument("Trajectory duration must be finite");
+            throw std::invalid_argument("Motion duration is not finite; check control parameters");
         return duration;
     }
 

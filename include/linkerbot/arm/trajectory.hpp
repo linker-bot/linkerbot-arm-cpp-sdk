@@ -1,21 +1,77 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
+
+namespace linkerbot::transport::axis { class AxisCycle; }
 
 namespace linkerbot::arm::planning {
     using Joints = std::vector<double>;
     // Velocity, acceleration and braking, in rad/s, rad/s² and rad/s².
     using Profiles = std::array<Joints, 3>;
 
+    // An estimated point deadline, or an explicitly completed stream. No
+    // timer worker is needed; a reset wakes waiters to re-read the deadline.
+    class MotionClock {
+      public:
+        void start(std::optional<double> duration_s = {});
+        void finish();
+        // Keep the reservation across cancellation until the worker unwinds.
+        // A point may pass its original submission deadline to release().
+        [[nodiscard]] bool reserve();
+        [[nodiscard]] bool reserved() const;
+        void handoff(double duration_s);
+        void release();
+        // The arm's native cycle owns the stream. Keep only a weak reference
+        // so a stopped or closed connection does not stay alive for the clock.
+        bool submit_stream(const std::shared_ptr<transport::axis::AxisCycle> &, uint64_t key,
+                           const std::function<void()> &admit);
+        void track_stream(const std::shared_ptr<transport::axis::AxisCycle> &, uint64_t key);
+        void clear_stream(uint64_t key);
+        void request_cancel();
+        [[nodiscard]] bool cancelled() const noexcept { return cancelled_.load(); }
+        [[nodiscard]] bool done() const;
+        [[nodiscard]] bool wait_done(std::optional<double> timeout_s = {}) const;
+        // Cancellation can mark motion done before its owner has restored
+        // controller settings. Close and disable must wait for that owner.
+        [[nodiscard]] bool wait_released(double timeout_s) const;
+        // The owner waits on its existing cancellation condition. An earlier
+        // receipt may only wake it; completion is checked on the actual ticket.
+        void notify_delivery();
+        [[nodiscard]] bool wait_cancelled(double timeout_s, bool wake_on_delivery = false);
+
+      private:
+        using Clock = std::chrono::steady_clock;
+        mutable std::mutex mutex_;
+        mutable std::condition_variable changed_;
+        Clock::time_point end_ = Clock::time_point::min();
+        std::optional<Clock::time_point> point_;
+        bool reserved_ = false;
+        bool releasing_ = false;
+        bool delivery_ = false;
+        std::optional<std::pair<std::weak_ptr<transport::axis::AxisCycle>, uint64_t>> stream_;
+        std::atomic<bool> cancelled_{false};
+    };
+
     // Shared arrival time uses the same stable expression as point commands.
     [[nodiscard]] double trapezoidal_duration(double distance, double speed, double acceleration);
     [[nodiscard]] double joint_duration(const Joints &start, const Joints &goal,
                                         const Joints &speeds, const Joints &accelerations);
+
+    // Host profiles must be positive. Controller settings being restored
+    // may instead have an explicit inclusive lower bound, including zero.
+    [[nodiscard]] bool valid_profile(const Joints &values, const Joints &maxima,
+                                     std::optional<double> minimum = {});
 
     // P7 external target admission. Commit the returned state only after
     // successful submission, preserving the previous sample on rejection.
@@ -75,7 +131,17 @@ namespace linkerbot::arm::planning {
 
     struct LineRates {
         double velocity, acceleration, angular_velocity, angular_acceleration;
+        [[nodiscard]] constexpr std::array<double, 4> components() const {
+            return {velocity, angular_velocity, acceleration, angular_acceleration};
+        }
     };
+    inline constexpr LineRates move_l_defaults{.05, .1, .3, .1};
+    inline constexpr LineRates move_l_maxima{.4, 1., 3., 1.};
+    // Only the SDK's MoveL command has these caps. Generic planners may
+    // legitimately use different rates for an application-supplied chain.
+    [[nodiscard]] std::optional<size_t> invalid_move_l_rate(const LineRates &requested);
+    [[nodiscard]] Profiles constrain_profiles(Profiles host, const Profiles &drive);
+    [[nodiscard]] bool csp_start_matches(const Joints &actual, const Joints &expected);
     struct LinearPlan {
         std::vector<Joints> points;
         Profiles measured;

@@ -1,8 +1,15 @@
+#include <linkerbot/arm/arm_cycle.hpp>
+#include <linkerbot/arm/device.hpp>
 #include <linkerbot/arm/trajectory.hpp>
+#include <linkerbot/can/fake_transport.hpp>
+#include <linkerbot/transport/axis_cycle.hpp>
+#include <linkerbot/transport/runtime.hpp>
 
 #include <cmath>
+#include <future>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 using namespace linkerbot::arm::planning;
 
@@ -11,10 +18,103 @@ namespace {
         if (!ok)
             throw std::runtime_error(msg);
     }
+
+    void check_release_admission() {
+        using namespace linkerbot;
+        using namespace std::chrono_literals;
+        transport::TransportRuntime runtime;
+        transport::ChannelSpec channel;
+        channel.key.backend = "fake";
+        channel.key.endpoint = "release-admission";
+        channel.configuration_fingerprint = "fake";
+        auto session = runtime.open_device(channel, {"arm", {}}, [] {
+            return std::make_unique<can::FakeTransport>();
+        });
+        auto device = std::make_shared<arm::ArmDevice>(session, arm::ArmModel::A7, arm::Side::kLeft);
+        auto cycle = std::shared_ptr<transport::axis::AxisCycle>(device, &device->cycle());
+        arm::ArmState::Limits limits;
+        limits.fill({-1., 1.});
+        const auto frame = device->state().encode_positions({}, limits)[0];
+        std::promise<void> reached, proceed;
+        auto reached_future = reached.get_future();
+        auto gate = proceed.get_future();
+        MotionClock clock;
+        check(clock.reserve(), "could not reserve the stream");
+        check(clock.submit_stream(cycle, 1, [&] {
+            cycle->stream_source(1, 2, [&](size_t index) -> transport::axis::Waypoint {
+                if (index) {
+                    reached.set_value();
+                    gate.wait(); // Hold the cycle lock until the release is pending.
+                }
+                return {{{61, frame}}, {0.}};
+            }, .05, {});
+        }), "initial stream was rejected");
+        if (reached_future.wait_for(2s) != std::future_status::ready) {
+            proceed.set_value();
+            clock.release();
+            throw std::runtime_error("cycle did not sample the second point");
+        }
+        auto release = std::async(std::launch::async, [&] { clock.release(); });
+        // Probe without changing the tracked key on builds that still let
+        // the admission callback enter while an earlier stream is retiring.
+        struct UnexpectedAdmission {};
+        bool rejected = false;
+        const auto limit = transport::Clock::now() + 500ms;
+        while (!rejected && transport::Clock::now() < limit) {
+            try {
+                rejected = !clock.submit_stream(cycle, 2, [] { throw UnexpectedAdmission{}; });
+            } catch (const UnexpectedAdmission &) {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        proceed.set_value();
+        release.get();
+        check(rejected, "release allowed a second stream to replace its cancellation key");
+        check(clock.wait_released(0.), "release did not return ownership");
+    }
 }
 
 int main() {
+    check_release_admission();
+    MotionClock motion;
+    check(motion.done(), "a new clock must be idle");
+    check(motion.reserve(), "cannot reserve idle planner");
+    check(!motion.wait_done(0.), "an owned stream must wait for completion");
+    motion.request_cancel();
+    check(motion.wait_cancelled(.1) && !motion.done(), "cancellation skipped stream cleanup");
+    motion.finish();
+    check(!motion.reserve(), "cancelled worker still owns cleanup");
+    check(!motion.wait_released(0.), "cancelled worker released cleanup too early");
+    motion.release();
+    check(motion.wait_released(0.), "cleanup wait did not notice release");
+    check(motion.reserve(), "cleanup did not release the planner");
+    motion.handoff(10.);
+    motion.release();
+    check(!motion.done() && !motion.reserve(), "lost point deadline at handoff");
+    motion.finish();
+    check(motion.reserve(), "cannot reserve after finish");
+    motion.handoff(10.);
+    motion.request_cancel();
+    motion.release();
+    check(motion.done() && !motion.reserved(), "revived cancelled point at handoff");
+    motion.start(2.);
+    check(!motion.cancelled() && !motion.done(), "new point inherited stale cancellation");
+    motion.start(.002);
+    check(motion.wait_done(.5) && !motion.cancelled(), "expiry was confused with cancellation");
+    motion.notify_delivery();
+    check(!motion.wait_cancelled(.01, true), "receipt was confused with cancellation");
+    check(!invalid_move_l_rate(move_l_defaults) && !invalid_move_l_rate(move_l_maxima) &&
+          invalid_move_l_rate({.4, 1., 3.01, 1.}) == 1 &&
+          invalid_move_l_rate({.4, NAN, 3., 1.}) == 2, "MoveL limits changed");
+    check(csp_start_matches({0.}, {.01}) && !csp_start_matches({0.}, {.010001}),
+          "CSP start tolerance");
     const Profiles bounds{Joints{0.5, 2}, Joints{1, 4}, Joints{2, 2}};
+    check(constrain_profiles(bounds, {Joints{1, 1}, Joints{3, 2}, Joints{4, 1}}) ==
+              Profiles{Joints{.5, 1}, Joints{1, 2}, Joints{2, 1}}, "MoveL loosened drive bounds");
+    check(valid_profile({0, 2}, bounds[0], 0) && !valid_profile({0, 2}, bounds[0]),
+          "controller and CSP bounds must differ at zero");
+    check(!valid_profile({NAN, 1}, bounds[0]) && !valid_profile({1}, bounds[0]) &&
+          !valid_profile({.2, 2.1}, bounds[0]), "invalid motion profile accepted");
     const auto csp = JointTrajectory::synchronized({0, 1}, {1, -1}, bounds, 0.01);
     check(csp.size() == 250, "unexpected acceleration, cruise or braking time");
     check(csp.point(csp.size() - 1) == Joints{1, -1}, "final point");
