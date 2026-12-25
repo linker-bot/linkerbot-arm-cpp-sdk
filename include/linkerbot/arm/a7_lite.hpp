@@ -44,7 +44,7 @@ namespace linkerbot::arm {
         // denotes a register (PP/CSP) target rather than MIT impedance.
         using MitTargets = std::array<std::optional<std::array<double, 4>>, 7>;
 
-        explicit A7LiteState(Side side);
+        explicit A7LiteState(Side side, uint8_t id_offset = 0);
 
         // Wire encoder only. The motion controller checks drive mode, enable
         // state, feedback age and admission before submitting a position batch.

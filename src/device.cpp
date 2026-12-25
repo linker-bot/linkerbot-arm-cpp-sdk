@@ -12,47 +12,40 @@ namespace linkerbot::arm {
         using transport::Deadline;
         using transport::SendReceipt;
         constexpr size_t kJoints = 7;
-
-        struct Layout {
-            ArmModel model;
-            const char *key;
-            const char *discovery;
-            Drive proximal, wrist;
-            double socketcan_period_s;
-        };
         // Discovery needs the distal protocol first: A7 and P7 share J1–J5.
-        constexpr Layout layouts[] = {
-            {ArmModel::A7Lite, "a7_lite", "a7lite", Drive::A7Lite, Drive::A7Lite, .0001},
-            {ArmModel::P7, "p7", "p7", Drive::A7V1, Drive::P7V2, .0001},
-            {ArmModel::A7, "a7", "a7", Drive::A7V1, Drive::A7V1, .0001},
-            {ArmModel::H75, "h75", "h75", Drive::H75, Drive::H75, .0002},
+        constexpr ArmLayout layouts[] = {
+            {ArmModel::A7Lite, "a7_lite", "a7lite", Drive::A7Lite, Drive::A7Lite, .0001, "A7lite", 0, "a7_lite"},
+            {ArmModel::P7, "p7", "p7", Drive::A7V1, Drive::P7V2, .0001, "P7", 0, "p7"},
+            {ArmModel::A7, "a7", "a7", Drive::A7V1, Drive::A7V1, .0001, "A7", 0, "a7"},
+            {ArmModel::H75, "h75", "h75", Drive::H75, Drive::H75, .0002, "H75", 2, "h75"},
         };
-
-        const Layout &layout(ArmModel model) {
-            for (const auto &item : layouts)
-                if (item.model == model) return item;
-            throw can::ValidationError("Invalid arm model");
-        }
 
         double seconds(Deadline stamp) {
             return std::chrono::duration<double>(stamp.time_since_epoch()).count();
         }
+
     } // namespace
+
+    const ArmLayout &layout(ArmModel model) {
+        for (const auto &item : layouts)
+            if (item.model == model) return item;
+        throw can::ValidationError("Invalid arm model");
+    }
 
     ArmModel model_from_name(std::string_view key) {
         for (const auto &item : layouts)
-            if (item.key == key || item.discovery == key) return item.model;
+            if (item.key == key || (item.discovery && item.discovery == key)) return item.model;
         throw can::ValidationError("Unknown arm model");
     }
 
     std::vector<std::string_view> arm_models() {
         // Public order follows the existing enum, independently of probe order.
-        auto ordered = std::vector<Layout>(std::begin(layouts), std::end(layouts));
-        std::sort(ordered.begin(), ordered.end(), [](const Layout &a, const Layout &b) { return a.model < b.model; });
+        auto ordered = std::vector<ArmLayout>(std::begin(layouts), std::end(layouts));
+        std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.model < b.model; });
         std::vector<std::string_view> names;
         names.reserve(ordered.size());
         for (const auto &item : ordered)
-            names.push_back(item.discovery);
+            names.push_back(item.discovery ? item.discovery : item.key);
         return names;
     }
 
@@ -66,7 +59,7 @@ namespace linkerbot::arm {
 
     std::string_view drive_name(Drive type) {
         for (const auto &item : layouts)
-            if (item.wrist == type) return item.discovery;
+            if (item.wrist == type && item.discovery) return item.discovery;
         throw can::ValidationError("Unknown arm drive");
     }
 
@@ -74,9 +67,10 @@ namespace linkerbot::arm {
         Side side, const std::function<bool(std::string_view, uint8_t)> &check) {
         Identification result;
         const uint8_t first = first_motor(side);
-        const Layout *found = nullptr;
+        const ArmLayout *found = nullptr;
         std::string conflicts;
         for (const auto &item : layouts) {
+            if (!item.discovery) continue; // Pro is selected explicitly; the probe cannot distinguish it.
             bool hit = false;
             for (size_t i : {5u, 6u}) {
                 const auto id = static_cast<uint8_t>(first + i);
@@ -97,10 +91,10 @@ namespace linkerbot::arm {
             // A proximal response can only be a hint, never a complete arm.
             size_t hints = 0;
             for (const auto &item : layouts) {
-                if (item.proximal != item.wrist || !check(item.discovery, first)) continue;
+                if (!item.discovery || item.proximal != item.wrist || !check(item.discovery, first)) continue;
                 result.model = item.discovery;
                 for (const auto &other : layouts)
-                    if (other.proximal == item.proximal) ++hints;
+                    if (other.discovery && other.proximal == item.proximal) ++hints;
             }
             if (!hints) return {};
             if (hints > 1) result.model.reset();
@@ -124,15 +118,48 @@ namespace linkerbot::arm {
         return result;
     }
 
+    std::optional<Identification> identify_bus(
+        Side side, double response_s, double deadline_s,
+        const ProbeWrite &send, const ProbeRead &receive, const std::function<double()> &now) {
+        if (!std::isfinite(response_s) || response_s <= 0 || !std::isfinite(deadline_s))
+            throw can::ValidationError("Invalid arm discovery timeout");
+        return identify(side, [&](std::string_view name, uint8_t id) {
+            const auto drive = drive_from_name(name);
+            // A matching packet already waiting in the socket is not a
+            // response to the probe. The total deadline bounds this drain
+            // even on a channel that never goes quiet.
+            for (;;) {
+                if (now() >= deadline_s) throw can::TimeoutError("scan timed out before sending a probe");
+                if (!receive(0)) break;
+            }
+            const auto remaining = deadline_s - now();
+            if (remaining <= 0) throw can::TimeoutError("scan timed out before sending a probe");
+            send(protocol::probe(drive, id), std::min(response_s, remaining));
+            const auto until = std::min(deadline_s, now() + response_s);
+            for (;;) {
+                const auto wait = until - now();
+                if (wait <= 0) break;
+                const auto packet = receive(wait);
+                if (!packet) break;
+                if (now() >= deadline_s) break;
+                if (protocol::matches_probe(drive, id, *packet)) return true;
+            }
+            if (now() >= deadline_s)
+                throw can::TimeoutError("scan timed out while waiting for an identity response");
+            return false;
+        });
+    }
+
     ArmState::ArmState(ArmModel model, Side side)
-        : model_(model), first_id_(first_motor(side)) {
-        (void)layout(model);
+        : model_(model), first_id_(first_motor(side) + layout(model).id_offset) {
+        if (first_motor(side) + layout(model).id_offset + 6 > 255 || layout(model).brake_count > BrakeRevisions{}.size())
+            throw can::ValidationError("Invalid arm layout");
         if (drive(0) == Drive::A7Lite)
-            lite_.emplace(side);
+            lite_.emplace(side, layout(model).id_offset);
         for (size_t i = 0; i < kJoints; ++i) {
             joints_[i].motor_id = motor_id(i);
             if (drive(i) == Drive::H75)
-                scales_[i].emplace(100., 6000., 33., 3.141592653589793);
+                scales_[i].emplace();
         }
     }
 
@@ -144,8 +171,7 @@ namespace linkerbot::arm {
 
     Drive ArmState::drive(size_t i) const {
         (void)motor_id(i);
-        const auto &item = layout(model_);
-        return i < 5 ? item.proximal : item.wrist;
+        return layout(model_).drive(i);
     }
 
     double ArmState::socketcan_period_s() const {
@@ -207,10 +233,7 @@ namespace linkerbot::arm {
         std::lock_guard lock(mutex_);
         for (size_t i = 0; i < kJoints; ++i) {
             const double angle = angles[i];
-            const auto [lo, hi] = limits[i];
-            if (!std::isfinite(angle) || std::abs(angle) > std::numeric_limits<float>::max() ||
-                !(lo <= angle && angle <= hi))
-                throw can::ValidationError("Invalid joint position or limit");
+            protocol::validate_position(i, angle, &limits[i]);
             const auto id = motor_id(i);
             if (drive(i) == Drive::P7V2) {
                 const auto &w = wrists_[i - 5];
@@ -280,6 +303,11 @@ namespace linkerbot::arm {
     }
 
     std::optional<JointFeedback> ArmState::consume(const can::Message &f, double at) {
+        return consume_with_lite_offset(f, at, 0);
+    }
+
+    std::optional<JointFeedback> ArmState::consume_with_lite_offset(
+        const can::Message &f, double at, double lite_clock_offset) {
         if (!std::isfinite(at) || f.is_extended != lite_.has_value() || f.is_fd || f.is_brs ||
             f.format == can::FrameFormat::kFd || !f.is_rx.value_or(true) || f.dlc > 8 ||
             f.dlc < 2 || f.id > (lite_ ? 0x1fffffffu : 0x7ffu))
@@ -298,7 +326,7 @@ namespace linkerbot::arm {
             if (auto r = protocol::lite_reply(id, f); r && r->index == protocol::lite::mode) {
                 joint.mode = r->value[0];
                 joint.mode_at_s = at;
-            } else if (auto q = lite_->consume(f, at)) {
+            } else if (auto q = lite_->consume(f, at + lite_clock_offset)) {
                 joint.angle = q->angle;
                 joint.velocity = q->velocity;
                 joint.torque = q->torque;
@@ -418,7 +446,7 @@ namespace linkerbot::arm {
         std::lock_guard lock(mutex_);
         for (size_t i = 0; i < kJoints; ++i) {
             const auto &j = joints_[i];
-            if (brakes && i < brakes->size() && (*brakes)[i] != j.disabled_revision)
+            if (brakes && i < layout(model_).brake_count && (*brakes)[i] != j.disabled_revision)
                 throw can::FaultedError("H75 brake release has not been sent");
             if (!j.angle || !fresh(j.motion_at_s[0]) || !fresh(j.status_at_s) ||
                 !fresh(j.mode_at_s) || j.status_at_s < after || j.mode_at_s < after ||
@@ -541,9 +569,19 @@ namespace linkerbot::arm {
     }
 
     std::optional<JointFeedback> ArmDevice::receive_until(Deadline deadline) {
+        const auto reader = lock_reader();
+        return receive_feedback(deadline);
+    }
+
+    std::unique_lock<std::mutex> ArmDevice::lock_reader() {
         std::unique_lock reader(receiver_, std::try_to_lock);
         if (!reader)
             throw can::FaultedError("Arm feedback already has a reader");
+        return reader;
+    }
+
+    std::optional<JointFeedback> ArmDevice::receive_feedback(
+        Deadline deadline, std::optional<uint64_t> after_claim) {
         do {
             const auto item = inbox_->receive_until(deadline);
             check_route();
@@ -551,10 +589,47 @@ namespace linkerbot::arm {
                 break;
             if (item->generation != generation_)
                 throw can::ClosedError("Arm feedback from another generation");
-            if (auto value = state_.consume(item->message, seconds(item->received_at)))
+            if (after_claim && item->received_order <= *after_claim)
+                continue;
+            if (auto value = state_.consume(item->message, seconds(item->received_at))) {
                 return value;
+            }
         } while (transport::Clock::now() < deadline);
         return {};
+    }
+
+    uint64_t ArmDevice::wait_for_send(const SendReceipt &ticket, Deadline deadline) {
+        const auto result = ticket.wait_until(deadline);
+        if (result.error) std::rethrow_exception(result.error);
+        if (result.outcome == transport::SendOutcome::expired ||
+            result.outcome == transport::SendOutcome::pending)
+            throw can::TimeoutError("Arm read request timed out");
+        if (result.outcome != transport::SendOutcome::dispatched || !result.claimed_order)
+            throw can::FaultedError("Arm read request was not dispatched");
+        return *result.claimed_order;
+    }
+
+    ArmSnapshot ArmDevice::read_feedback(Deadline deadline) {
+        const auto admission = admit(deadline);
+        const auto reader = lock_reader();
+        const auto since = seconds(transport::Clock::now());
+        std::optional<uint64_t> after_claim;
+        for (int attempt = 0; attempt < 2 && transport::Clock::now() < deadline; ++attempt) {
+            if (polling_ != Polling::motion) {
+                const auto claim = wait_for_send(submit(state_.queries(), deadline), deadline);
+                // An asynchronous report can enter the inbox while our query
+                // waits behind another sender. Only the explicit sweep fences
+                // those reports; a periodic read still follows its own stream.
+                if (!after_claim) after_claim = claim;
+            }
+            const auto until = polling_ == Polling::motion || attempt ? deadline :
+                std::min(deadline, transport::Clock::now() + std::chrono::milliseconds(45));
+            while (transport::Clock::now() < until && receive_feedback(until, after_claim)) {
+                if (const auto sample = state_.snapshot(); sample && sample->captured_at_s >= since)
+                    return *sample;
+            }
+        }
+        throw can::TimeoutError("Arm did not return motion feedback from all seven axes");
     }
 
     void ArmDevice::start_polling(double period_s) {
@@ -564,13 +639,77 @@ namespace linkerbot::arm {
         for (const auto &frame : state_.queries())
             tasks.emplace_back(frame.id & 0xff, frame);
         cycle_->poll(tasks, period_s);
-        polling_ = true;
+        polling_ = Polling::motion;
+    }
+
+    void ArmDevice::configure_lite_report_off(Deadline deadline) {
+        using namespace std::chrono_literals;
+        const auto lock = admit(deadline);
+        auto *lite = lite_state();
+        if (!lite)
+            throw can::ValidationError("Report-OFF configuration requires an A7 Lite drive");
+        const auto frames = lite->report_off_queries();
+        std::vector<uint8_t> ids;
+        for (size_t i = 0; i < frames.size(); ++i)
+            ids.push_back(state_.motor_id(i));
+        FeedbackPlan::configure_report_off(ids, [&](size_t i) {
+            const auto until = std::min(deadline, transport::Clock::now() + 1s);
+            auto ticket = submit({frames[i]}, until);
+            try {
+                (void)wait_for_send(ticket, until);
+            } catch (...) {
+                session_->cancel_pending({ticket});
+                throw;
+            }
+        }, [&](size_t i) {
+            check_route();
+            if (transport::Clock::now() >= deadline)
+                throw can::TimeoutError("A7 Lite report-OFF deadline expired");
+            const auto sample = lite->latest(ids[i]);
+            return sample ? sample->type2_count : uint64_t{0};
+        });
+    }
+
+    void ArmDevice::start_feedback_polling(double joint_hz, double current_hz, double temperature_hz) {
+        const auto plan = FeedbackPlan::from_rates(state_.model(), joint_hz, current_hz, temperature_hz);
+        if (state_.drive(0) == Drive::A7Lite) {
+            if (plan.combined) start_polling(*plan.combined);
+            else stop_polling();
+            return;
+        }
+        std::lock_guard lock(admission_);
+        check_route();
+        const auto start = seconds(transport::Clock::now());
+        std::vector<transport::axis::Request> tasks;
+        for (size_t i = 0; i < kJoints; ++i) {
+            const auto id = state_.motor_id(i);
+            if (state_.drive(i) == Drive::P7V2) {
+                // No implicit watchdog hold or target replay on a reader.
+                if (plan.wrist)
+                    tasks.emplace_back(id, *plan.wrist, start + *plan.wrist * i / kJoints,
+                                       protocol::p7_state(id, protocol::p7::query),
+                                       transport::axis::Poll::regular, false);
+                continue;
+            }
+            auto combined = plan.combined;
+            auto registers = plan.registers;
+            if (combined && state_.drive(i) == Drive::A7V1) {
+                for (uint8_t op : {protocol::v1::position, protocol::v1::velocity, protocol::v1::torque})
+                    registers.emplace_back(op, *combined);
+                combined.reset();
+            }
+            auto axis = FeedbackPlan::requests(state_, id, combined, registers, {}, start);
+            tasks.insert(tasks.end(), axis.begin(), axis.end());
+        }
+        cycle_->replace(1, tasks);
+        // A current/temperature-only plan still needs a separate motion sweep.
+        polling_ = tasks.empty() ? Polling::off : plan.combined ? Polling::motion : Polling::auxiliary;
     }
 
     void ArmDevice::stop_polling() {
         std::lock_guard lock(admission_);
         cycle_->stop_polling();
-        polling_ = false;
+        polling_ = Polling::off;
     }
 
     std::map<int, std::map<std::string, uint64_t>> ArmDevice::poll_stats() const {
@@ -607,8 +746,8 @@ namespace linkerbot::arm {
         if (!enabled && state_.drive(0) == Drive::H75) {
             // The low-level asynchronous stop has one ordered receipt. The
             // checked stop instead verifies each lock before powering down.
-            commands.push_back(protocol::command(state_.motor_id(0), protocol::v1::brake, 0));
-            commands.push_back(protocol::command(state_.motor_id(1), protocol::v1::brake, 0));
+            for (size_t i = 0; i < layout(state_.model()).brake_count; ++i)
+                commands.push_back(protocol::command(state_.motor_id(i), protocol::v1::brake, 0));
         }
         for (size_t i = 0; i < kJoints; ++i)
             commands.push_back(state_.enable_request(i, enabled));
@@ -644,8 +783,10 @@ namespace linkerbot::arm {
                              h75 ? &brake_revisions_ : nullptr);
         Guard brakes;
         if (h75)
-            brakes = [checks = brake_guards_] {
-                return !checks[0] || !checks[1] || checks[0]() || checks[1]();
+            brakes = [checks = brake_guards_, count = layout(state_.model()).brake_count] {
+                for (size_t i = 0; i < count; ++i)
+                    if (!checks[i] || checks[i]()) return true;
+                return false;
             };
         return cycle_->send(targets, deadline, guard(std::move(brakes)));
     }

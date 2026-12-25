@@ -14,11 +14,13 @@ if(NOT TARGET linkerbot::can)
     endif()
 endif()
 
-add_library(linkerbot-arm STATIC src/a7_lite.cpp src/device.cpp src/lifecycle.cpp src/motor_protocol.cpp src/trajectory.cpp)
+add_library(linkerbot-arm STATIC src/a7_lite.cpp src/device.cpp src/lifecycle.cpp
+    src/motion_profile.cpp src/motor_protocol.cpp src/trajectory.cpp)
 add_library(linkerbot::arm ALIAS linkerbot-arm)
 target_include_directories(linkerbot-arm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(linkerbot-arm PUBLIC linkerbot::can)
 target_compile_features(linkerbot-arm PUBLIC cxx_std_17)
+target_compile_definitions(linkerbot-arm PUBLIC LINKERBOT_ARM_HAS_DEVICE_RUNTIME=1)
 set_target_properties(linkerbot-arm PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 find_package(Eigen3 3.3 QUIET NO_MODULE)

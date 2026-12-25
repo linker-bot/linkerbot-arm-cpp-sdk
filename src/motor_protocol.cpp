@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <sstream>
 
 namespace linkerbot::arm::protocol {
     namespace {
@@ -43,12 +46,6 @@ namespace linkerbot::arm::protocol {
             if (!bits || bits > 32 || !(lo < hi) || !std::isfinite(hi - lo))
                 throw can::ValidationError("Invalid motor field range");
             return static_cast<uint32_t>((uint64_t{1} << bits) - 1);
-        }
-
-        // A7 Lite uses truncation, not the P7 drive's nearest-count mapping.
-        uint16_t mit_field(double value, double lo, double hi) {
-            finite(value);
-            return static_cast<uint16_t>((std::clamp(value, lo, hi) - lo) * 65535.0 / (hi - lo));
         }
 
         int64_t signed_be(const uint8_t *data, size_t length) {
@@ -105,6 +102,19 @@ namespace linkerbot::arm::protocol {
         return single;
     }
 
+    void validate_position(size_t axis, double value, const std::pair<double, double> *bounds) {
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+            throw can::ValidationError("Joint " + std::to_string(axis) +
+                                       " angle must be a finite float32 value");
+        if (bounds && !(bounds->first <= value && value <= bounds->second)) {
+            std::ostringstream message;
+            message.imbue(std::locale::classic());
+            message << "Joint " << axis << " angle " << std::fixed << std::setprecision(4)
+                    << value << " rad out of range [" << bounds->first << ", " << bounds->second << "]";
+            throw can::ValidationError(message.str());
+        }
+    }
+
     std::optional<std::pair<double, double>> v1_range(size_t field, double lower, double upper) {
         if (field >= v1_limits.size() || !(lower < upper) || !std::isfinite(upper - lower))
             return std::nullopt;
@@ -130,9 +140,14 @@ namespace linkerbot::arm::protocol {
         return lo + (static_cast<double>(raw) / max_count(lo, hi, bits)) * (hi - lo);
     }
 
+    double p7::feedforward(double delta, double magnitude) {
+        if (delta == 0. || magnitude == 0.) return 0.;
+        return std::clamp(std::copysign(magnitude, delta), -velocity_limit, velocity_limit);
+    }
+
     can::Message ptm(uint8_t motor, double angle, double velocity, double kp, double kd, double torque) {
         const auto p = quantize(angle, -12.5, 12.5, 16);
-        const auto v = quantize(velocity, -10, 10, 12);
+        const auto v = quantize(velocity, -p7::velocity_limit, p7::velocity_limit, 12);
         const auto k = quantize(kp, 0, 250, 12);
         const auto d = quantize(kd, 0, 50, 12);
         const auto t = quantize(torque, -50, 50, 12);
@@ -174,7 +189,8 @@ namespace linkerbot::arm::protocol {
         if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 || frame.data[0] > 5)
             return std::nullopt;
         const auto [p, v, t] = counts(frame);
-        return P7Feedback{{dequantize(p, -12.5, 12.5, 16), dequantize(v, -10, 10, 12),
+        return P7Feedback{{dequantize(p, -12.5, 12.5, 16),
+                           dequantize(v, -p7::velocity_limit, p7::velocity_limit, 12),
                            dequantize(t, -50, 50, 12)},
                           frame.data[0], frame.data[6], frame.data[7]};
     }
@@ -195,25 +211,48 @@ namespace linkerbot::arm::protocol {
 
     double read_iq24(const Word &value) { return signed_be(value.data(), 4) / kQ24; }
 
+    Word saturated_iq24(double value) {
+        finite(value);
+        return iq24(std::clamp(value, -128., 2147483647. / kQ24));
+    }
+
+    double read_iq8(const uint8_t *data, size_t length) {
+        if (!data || !length) throw can::ValidationError("IQ8 payload is empty");
+        return signed_be(data, length >= 4 ? 4 : length >= 2 ? 2 : 1) / 256.0;
+    }
+
+    double H75Scale::motor_turns(double value, double gear) { return value * gear / kTau; }
+    double H75Scale::radians(double turns, double gear) { return turns * kTau / gear; }
+    double H75Scale::motor_rpm(double value, double gear) { return value * gear * 60. / kTau; }
+    double H75Scale::radians_s(double rpm, double gear) { return rpm * kTau / 60. / gear; }
+
+    double H75Scale::profile_fraction(double value, double gear, double rpm, double compensation) {
+        return std::clamp(motor_rpm(value * compensation, gear) / rpm, -1., 1.);
+    }
+
+    double H75Scale::profile_value(double fraction, double gear, double rpm, double compensation) {
+        return radians_s(fraction * rpm, gear) / compensation;
+    }
+
     H75Scale::H75Scale(double gear, double rpm, double current, double velocity_scale)
         : gear(gear), rpm(rpm), current(current), velocity_scale(velocity_scale) {
-        for (double n : {gear, rpm, current, velocity_scale, rpm * kTau / 60 / gear,
-                         rpm * kTau / 60 / gear / velocity_scale}) {
+        for (double n : {gear, rpm, current, velocity_scale, radians_s(rpm, gear),
+                         profile_value(1., gear, rpm, velocity_scale)}) {
             if (!(n > 0 && std::isfinite(n)))
                 throw can::ValidationError("Invalid H75 motor scale");
         }
     }
 
-    Word H75Scale::position(double angle) const { return iq24(angle * gear / kTau); }
+    Word H75Scale::position(double angle) const { return iq24(motor_turns(angle, gear)); }
 
     std::pair<Word, double> H75Scale::profile(double value, bool velocity) const {
         const double compensation = velocity ? velocity_scale : 1;
-        const double limit = rpm * kTau / 60 / gear / compensation;
+        const double limit = profile_value(1., gear, rpm, compensation);
         const double minimum = velocity ? 0 : 1e-4;
         if (!(minimum <= value && value <= limit))
             throw can::ValidationError("Invalid H75 profile value");
-        auto word = iq24(std::clamp(value * compensation * gear * 60 / kTau / rpm, 0.0, 1.0));
-        auto effective = [&] { return read_iq24(word) * rpm * kTau / 60 / gear / compensation; };
+        auto word = iq24(profile_fraction(value, gear, rpm, compensation));
+        auto effective = [&] { return profile_value(read_iq24(word), gear, rpm, compensation); };
         if (!velocity && effective() < minimum)
             word = iq24(read_iq24(word) + 1 / kQ24);
         if (value > 0 && effective() <= 0)
@@ -225,12 +264,12 @@ namespace linkerbot::arm::protocol {
         if (!data || !length || (opcode != v1::temperature && length < 4))
             throw can::ValidationError("Short H75 sensor payload");
         if (opcode == v1::temperature)
-            return signed_be(data, length >= 4 ? 4 : length >= 2 ? 2 : 1) / 256.0;
+            return read_iq8(data, length);
         const double value = signed_be(data, 4) / kQ24;
         switch (opcode) {
         case v1::current: return value * current;
-        case v1::velocity: return value * rpm * kTau / 60 / gear;
-        case v1::position: return value * kTau / gear;
+        case v1::velocity: return radians_s(value * rpm, gear);
+        case v1::position: return radians(value, gear);
         default: throw can::ValidationError("Unsupported H75 sensor");
         }
     }
@@ -239,8 +278,8 @@ namespace linkerbot::arm::protocol {
         if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 || frame.data[0] != v1::h75_motion)
             return std::nullopt;
         const auto *d = frame.data.data();
-        return H75Feedback{signed_be(d + 1, 3) / 65536.0 * kTau / gear,
-                           signed_be(d + 4, 2) * (rpm / 16384) * kTau / 60 / gear,
+        return H75Feedback{radians(signed_be(d + 1, 3) / 65536.0, gear),
+                           radians_s(signed_be(d + 4, 2) * (rpm / 16384), gear),
                            signed_be(d + 6, 2) * (current / 16384)};
     }
 
@@ -279,14 +318,42 @@ namespace linkerbot::arm::protocol {
         return RegisterReply{uint16_t(d[0] | (d[1] << 8)), {d[4], d[5], d[6], d[7]}};
     }
 
+    // A7 Lite truncates instead of using the P7 nearest-count mapping.
+    double lite::quantize(double value, double lo, double hi, double counts) {
+        finite(value);
+        if (!(lo < hi) || !std::isfinite(hi - lo) || !(counts >= 0) || !std::isfinite(counts))
+            throw can::ValidationError("Invalid A7 Lite field range");
+        return std::trunc((std::clamp(value, lo, hi) - lo) * counts / (hi - lo));
+    }
+
+    void lite::validate_mit(size_t axis, const MitFields &fields) {
+        static constexpr const char *names[] = {"position", "velocity", "kp", "kd", "torque"};
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const auto [lo, hi] = mit_limits[i];
+            if (lo <= fields[i] && fields[i] <= hi) continue;
+            std::ostringstream message;
+            message.imbue(std::locale::classic());
+            message << "Joint " << axis << " MIT " << names[i] << ' ' << fields[i]
+                    << " out of range [" << lo << ", " << hi << ']';
+            throw can::ValidationError(message.str());
+        }
+    }
+
+    std::pair<double, double> lite::hold(double kp, double kd) {
+        return {std::max(kp, hold_gains.first), std::max(kd, hold_gains.second)};
+    }
+
     can::Message mit(uint8_t motor, double angle, double velocity, double kp, double kd, double torque) {
-        const auto t = mit_field(torque, -14, 14);
-        auto frame = packet(0x01000000u | (uint32_t(t) << 8) | motor, 8, true);
-        size_t i = 0;
-        for (auto n : {mit_field(angle, -12.57, 12.57), mit_field(velocity, -33, 33),
-                       mit_field(kp, 0, 500), mit_field(kd, 0, 5)}) {
-            frame.data[i++] = uint8_t(n >> 8);
-            frame.data[i++] = uint8_t(n);
+        const lite::MitFields values{angle, velocity, kp, kd, torque};
+        const auto field = [&](size_t i) {
+            const auto [lo, hi] = lite::mit_limits[i];
+            return static_cast<uint16_t>(lite::quantize(values[i], lo, hi, 65535.));
+        };
+        auto frame = packet(0x01000000u | (uint32_t(field(4)) << 8) | motor, 8, true);
+        for (size_t i = 0; i < 4; ++i) {
+            const auto n = field(i);
+            frame.data[i * 2] = uint8_t(n >> 8);
+            frame.data[i * 2 + 1] = uint8_t(n);
         }
         return frame;
     }

@@ -96,8 +96,9 @@ namespace linkerbot::arm {
                 if (rate > 1e-9)
                     tasks.emplace_back(id, 1. / rate, epoch + grid.value_or(0) * (index + .5) / 7,
                                        frame, transport::axis::Poll::held, false);
-                if (!combined || *combined > .2)
-                    tasks.emplace_back(id, .2, epoch, frame, transport::axis::Poll::watchdog, false);
+                if (!combined || *combined > protocol::p7::heartbeat_s)
+                    tasks.emplace_back(id, protocol::p7::heartbeat_s, epoch, frame,
+                                       transport::axis::Poll::watchdog, false);
                 return tasks;
             }
             if (drive != Drive::A7V1 && !h75)

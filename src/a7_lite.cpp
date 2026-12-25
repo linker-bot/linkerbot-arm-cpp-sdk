@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <limits>
 #include <vector>
 
 namespace linkerbot::arm {
@@ -20,7 +19,10 @@ namespace linkerbot::arm {
         throw can::ValidationError("Invalid arm side");
     }
 
-    A7LiteState::A7LiteState(Side side) : first_id_(first_motor(side)) {}
+    A7LiteState::A7LiteState(Side side, uint8_t id_offset) : first_id_(first_motor(side) + id_offset) {
+        if (first_motor(side) + id_offset + 6 > 255)
+            throw can::ValidationError("Invalid A7 Lite axis address range");
+    }
 
     A7LiteState::Frames A7LiteState::encode_positions(const Angles &angles,
                                                      const Limits &limits) const {
@@ -29,24 +31,16 @@ namespace linkerbot::arm {
 
     A7LiteState::Frames A7LiteState::encode_targets(const Angles &angles, const Limits &limits,
                                                    const MitTargets &mit) const {
-        static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
         Frames frames;
         for (size_t i = 0; i < frames.size(); ++i) {
-            const auto [lo, hi] = limits[i];
             const double value = angles[i];
-            // Match the SDK's closed bounds (including fixed joints). A custom
-            // kinematic model may use +/-infinity, but never NaN, as a bound.
-            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max() ||
-                !(lo <= value && value <= hi))
-                throw can::ValidationError("Invalid A7 Lite joint position or limit");
+            protocol::validate_position(i, value, &limits[i]);
             if (!mit[i]) {
                 frames[i] = protocol::lite_register(first_id_ + i, protocol::lite::position, protocol::float_word(value));
                 continue;
             }
             const auto [velocity, kp, kd, torque] = *mit[i];
-            if (!(std::abs(value) <= 12.57 && std::abs(velocity) <= 33 && kp >= 0 &&
-                  kp <= 500 && kd >= 0 && kd <= 5 && std::abs(torque) <= 14))
-                throw can::ValidationError("Invalid A7 Lite MIT target");
+            protocol::lite::validate_mit(i, {value, velocity, kp, kd, torque});
             frames[i] = protocol::mit(first_id_ + i, value, velocity, kp, kd, torque);
         }
         return frames;
@@ -79,9 +73,13 @@ namespace linkerbot::arm {
         sample.addressed_to_master = master;
         sample.type2_count += sample.type2;
         sample.received_at_s = received_at_s;
-        sample.angle = word(0) / 65535.0 * 25.14 - 12.57;
-        sample.velocity = word(2) / 65535.0 * 66.0 - 33.0;
-        sample.torque = word(4) / 65535.0 * 28.0 - 14.0;
+        const auto field = [&](size_t offset, size_t index) {
+            const auto [lo, hi] = protocol::lite::mit_limits[index];
+            return word(offset) / 65535.0 * (hi - lo) + lo;
+        };
+        sample.angle = field(0, 0);
+        sample.velocity = field(2, 1);
+        sample.torque = field(4, 4);
         sample.temperature = word(6) / 10.0;
         return sample;
     }

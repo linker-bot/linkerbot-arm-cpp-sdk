@@ -12,6 +12,7 @@ namespace linkerbot::arm::protocol {
     // Frame builders do no I/O. Submit their results (including multi-axis
     // batches) through the caller's existing transport::DeviceSession.
     enum class Drive { A7V1, P7V2, H75, A7Lite };
+    enum class Maintenance { ResetFault, CalibrateZero, SaveParameters };
     namespace v1 {
         inline constexpr uint8_t handshake = 0x01;
         inline constexpr uint8_t h75_handshake = 0x00;
@@ -46,6 +47,14 @@ namespace linkerbot::arm::protocol {
     } // namespace v1
 
     namespace lite {
+        using MitFields = std::array<double, 5>;
+        inline constexpr std::array<std::pair<double, double>, 5> mit_limits{{
+            {-12.57, 12.57}, {-33., 33.}, {0., 500.}, {0., 5.}, {-14., 14.}
+        }};
+        inline constexpr std::pair<double, double> hold_gains{20., 1.};
+        double quantize(double value, double lo, double hi, double counts);
+        void validate_mit(size_t axis, const MitFields &fields);
+        std::pair<double, double> hold(double kp, double kd);
         inline constexpr uint16_t mode = 0x7005;
         inline constexpr uint16_t position = 0x7016;
         inline constexpr uint16_t velocity_limit = 0x7017;
@@ -61,6 +70,10 @@ namespace linkerbot::arm::protocol {
     } // namespace lite
 
     namespace p7 {
+        inline constexpr double default_kp = 15., default_kd = 4., default_torque = 0.;
+        inline constexpr double default_velocity = 0., default_acceleration = 10.;
+        inline constexpr double heartbeat_s = .2, velocity_limit = 10.;
+        double feedforward(double delta, double magnitude);
         inline constexpr uint16_t flash_base = 0x600;
         inline constexpr uint8_t save = 0x00;
         inline constexpr uint8_t version = 0x0a;
@@ -88,6 +101,10 @@ namespace linkerbot::arm::protocol {
     uint32_t read_unsigned(const Word &value);
     Word float_word(double value);
     double read_float(const Word &value);
+    // Closed bounds include fixed joints. A custom chain may leave either
+    // end unbounded. Axis indices match the zero-based position API.
+    void validate_position(size_t axis, double value,
+                           const std::pair<double, double> *bounds = nullptr);
     struct Motion {
         double position, velocity, torque;
     };
@@ -118,8 +135,16 @@ namespace linkerbot::arm::protocol {
         double position, velocity, current; // measured amperes, not torque
     };
     struct H75Scale {
+        inline static constexpr std::array<double, 4> defaults{100., 6000., 33., 3.141592653589793};
         const double gear, rpm, current, velocity_scale;
+        H75Scale() : H75Scale(defaults[0], defaults[1], defaults[2], defaults[3]) {}
         H75Scale(double gear, double rpm, double current, double velocity_scale);
+        static double motor_turns(double radians, double gear);
+        static double radians(double turns, double gear);
+        static double motor_rpm(double radians_s, double gear);
+        static double radians_s(double rpm, double gear);
+        static double profile_fraction(double value, double gear, double rpm, double compensation);
+        static double profile_value(double fraction, double gear, double rpm, double compensation);
         Word position(double angle) const;
         // Returns both the wire value and the effective quantised setting.
         std::pair<Word, double> profile(double value, bool velocity) const;
@@ -127,6 +152,8 @@ namespace linkerbot::arm::protocol {
         std::optional<H75Feedback> feedback(const can::Message &frame) const;
     };
     Word iq24(double value);
+    Word saturated_iq24(double value);
+    double read_iq8(const uint8_t *data, size_t length);
     Word h75_gain(double value);
     double read_iq24(const Word &value);
 

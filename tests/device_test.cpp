@@ -5,8 +5,10 @@
 #include <linkerbot/transport/runtime.hpp>
 
 #include <cmath>
+#include <future>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 using namespace linkerbot;
 using namespace std::chrono_literals;
@@ -192,6 +194,10 @@ namespace {
                 (void)arm.receive_until(until);
             check(arm.state().snapshot(s.sequence).has_value(), "no periodic feedback");
             arm.stop_polling();
+            arm.start_feedback_polling(50., 0., 0.);
+            const auto sampled = arm.read_feedback(deadline);
+            check(sampled.sequence > s.sequence, "Hz polling did not return a complete fresh sample");
+            arm.start_feedback_polling(0., 0., 0.);
             arm.start_polling(0.03); // destructor must release an active plan
         }
         {
@@ -206,11 +212,105 @@ namespace {
         check(runtime.active_devices(bus.key) == 0, "device retained after close");
     }
 
+    void exercise_queued_feedback() {
+        using namespace transport;
+        TransportRuntime runtime;
+        ChannelSpec channel;
+        channel.key.backend = "fake";
+        channel.key.endpoint = "queued-feedback";
+        channel.configuration_fingerprint = "fake";
+        can::FakeTransport *peer{};
+        auto other = runtime.open_device(channel, {"other", {}}, [&] {
+            auto transport = std::make_unique<can::FakeTransport>();
+            peer = transport.get();
+            return transport;
+        });
+        auto session = runtime.open_device(channel, {"arm", {}}, [&] {
+            throw std::runtime_error("arm must share the existing channel");
+            return std::unique_ptr<can::CANTransport>{};
+        });
+        arm::ArmDevice arm(session, ArmModel::A7Lite, Side::kLeft);
+        const auto queries = arm.state().queries();
+        for (size_t i = 0; i + 1 < queries.size(); ++i)
+            peer->on_request(queries[i].id, [](const auto &query) {
+                return std::vector{reply(ArmModel::A7Lite, query, false)};
+            });
+
+        const auto deadline = Clock::now() + 1s;
+        peer->arm_tx_gate();
+        can::Message unrelated;
+        unrelated.id = 0x777;
+        unrelated.dlc = 1;
+        const auto blocker = other->submit({{unrelated}});
+        const auto blocked = peer->wait_until_tx_entered(200ms);
+        auto read = std::async(std::launch::async, [&] { return arm.read_feedback(deadline); });
+        const auto ready_by = Clock::now() + 200ms;
+        while (!session->health().pending_fifo && Clock::now() < ready_by)
+            std::this_thread::sleep_for(1ms);
+        const bool queued = session->health().pending_fifo != 0;
+        peer->inject(reply(ArmModel::A7Lite, queries.back(), false));
+        while (!arm.inbox()->health().pending && Clock::now() < ready_by)
+            std::this_thread::sleep_for(1ms);
+        const bool received = arm.inbox()->health().pending == 1;
+        peer->release_tx_gate();
+        check(blocked && queued && received, "did not stage feedback before the arm send claim");
+        check(blocker.wait_until(deadline).sent_frames == 1, "fixture blocker did not send");
+        try {
+            (void)read.get();
+            throw std::runtime_error("an unsolicited pre-claim report filled the missing seventh axis");
+        } catch (const can::TimeoutError &) {}
+
+        peer->on_request(queries.back().id, [](const auto &query) {
+            return std::vector{reply(ArmModel::A7Lite, query, false)};
+        });
+        check(arm.read_feedback(Clock::now() + 1s).joints.back().motor_id == 67,
+              "fresh seven-axis feedback did not recover");
+    }
+
+    void exercise_status_reply_deadline() {
+        using namespace transport;
+        TransportRuntime runtime;
+        ChannelSpec channel;
+        channel.key.backend = "fake";
+        channel.key.endpoint = "status-deadline";
+        channel.configuration_fingerprint = "fake";
+        can::FakeTransport *peer{};
+        auto session = runtime.open_device(channel, {"arm", {}}, [&] {
+            auto fake = std::make_unique<can::FakeTransport>();
+            peer = fake.get();
+            return fake;
+        });
+        arm::ArmDevice arm(session, ArmModel::A7Lite, Side::kLeft);
+        const auto request = arm.state().queries().front();
+        peer->on_request(request.id, [](const auto &query) {
+            return std::vector{reply(ArmModel::A7Lite, query, false)};
+        });
+        const auto deadline = Clock::now() + 1s;
+
+        auto probe = arm.begin_lite_status(0, deadline);
+        auto packet = arm.inbox()->receive_until(deadline);
+        check(packet.has_value(), "no response staged for the status deadline");
+        try {
+            // Finishing later is legitimate in an all-axis round, but a
+            // buffered response must still have arrived inside its budget.
+            (void)arm.finish_lite_status(*probe, packet->received_at - 1ns);
+            throw std::runtime_error("a late buffered status was accepted");
+        } catch (const can::TimeoutError &) {}
+
+        probe = arm.begin_lite_status(0, deadline);
+        packet = arm.inbox()->receive_until(deadline);
+        check(packet.has_value(), "no response staged for the next status probe");
+        const auto observed = arm.finish_lite_status(*probe, packet->received_at);
+        check(observed.received_order == packet->received_order,
+              "a buffered response that met the deadline was lost");
+    }
+
     void motion() {
         auto [p, v] = arm::planning::limit_stream_target({0, 0}, {0, 0.4}, {1, -1}, {1, 1}, {1, 1}, 0.1);
         check(std::abs(v[0] - 0.1) < 1e-9 && std::abs(v[1] - 0.3) < 1e-9 && p[1] > 0,
               "target reversal must brake before changing direction");
     }
+
 } // namespace
 
 int main() {
@@ -237,6 +337,8 @@ int main() {
               "P7 wrist must poll only the extra FA rate");
     }
     motion();
+    exercise_queued_feedback();
+    exercise_status_reply_deadline();
     for (auto model : {ArmModel::A7, ArmModel::A7Lite, ArmModel::P7, ArmModel::H75})
         for (auto side : {Side::kLeft, Side::kRight})
             exercise(model, side);

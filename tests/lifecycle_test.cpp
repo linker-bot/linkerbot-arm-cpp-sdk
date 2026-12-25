@@ -157,7 +157,13 @@ namespace {
         if (type == ArmModel::H75) modes.fill(arm::ControlMode::CSP);
         device.start_polling(0.1);
         expect<can::FaultedError>([&] { device.enable_checked(by); });
-        device.stop_polling();
+        device.start_feedback_polling(0., 0., 10.);
+        expect<can::FaultedError>([&] { device.enable_checked(by); });
+        if (type == ArmModel::H75) {
+            device.start_feedback_polling(0., 10., 0.);
+            expect<can::FaultedError>([&] { device.enable_checked(by); });
+        }
+        device.start_feedback_polling(0., 0., 0.);
         device.configure_modes(modes, by);
         rig.refuse = 2;
         expect<can::FaultedError>([&] { device.enable_checked(by); });
@@ -369,6 +375,39 @@ namespace {
         device.disable_checked(by);
     }
 
+    void maintenance(ArmModel model) {
+        using arm::protocol::Maintenance;
+        Rig rig(model);
+        auto &device = *rig.arm;
+        const auto by = Clock::now() + 3s;
+        rig.powered[6] = true;
+        expect<can::FaultedError>([&] { device.maintain(6, Maintenance::CalibrateZero, by); });
+        check(rig.bus->sent().size() == 1, "active drive received a calibration write");
+        rig.powered[6] = false;
+        device.maintain(6, Maintenance::CalibrateZero, by);
+        const auto sent = rig.bus->sent();
+        check(sent.size() == 4, "calibration must check status, zero and save once");
+        const auto &zero = sent[2], &save = sent[3];
+        if (model == ArmModel::A7Lite) {
+            check(zero.id == 0x0600fd43 && save.id == 0x1600fd43, "Lite zero/save type or ID");
+        } else if (model == ArmModel::P7) {
+            check(zero.id == 67 && zero.data[7] == 0xfe && save.id == 0x643 &&
+                  save.data[1] == 0 && save.data[6] == 0x15, "P7 zero/save sequence");
+        } else {
+            check(zero.id == 67 && zero.data[0] == arm::protocol::v1::calibrate_zero &&
+                  save.id == 67 && save.data[0] == arm::protocol::v1::save, "V1 zero/save sequence");
+        }
+        unsigned writes = 0;
+        expect<can::TransportIOError>([&] {
+            arm::lifecycle::maintain(device.state().drive(6), 67, Maintenance::CalibrateZero,
+                                    [&](const auto &) {
+                                        ++writes;
+                                        throw can::TransportIOError("zero failed");
+                                    }, [](double) { throw std::runtime_error("unexpected settle"); });
+        });
+        check(writes == 1, "zero failure must prevent save");
+    }
+
     void failures() {
         using arm::lifecycle::inspect_active;
         using arm::lifecycle::StateError;
@@ -421,6 +460,7 @@ int main() {
     for (const auto type : {ArmModel::A7, ArmModel::P7, ArmModel::A7Lite, ArmModel::H75}) {
         exercise(type);
         missing_status(type);
+        maintenance(type);
     }
     lite_stop_retries_only_unconfirmed_read();
     interrupted();
