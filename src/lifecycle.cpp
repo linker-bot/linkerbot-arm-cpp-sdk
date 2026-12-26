@@ -713,7 +713,7 @@ namespace linkerbot::arm {
                         try {
                             // Packets for other axes are retained in this
                             // round even if they arrived ahead of this axis.
-                            const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                            const auto window = std::chrono::duration_cast<Clock::duration>(
                                 std::chrono::duration<double>(budget));
                             receive([&](uint64_t order, const auto &frame, const auto &sample) {
                                 if (!sample) return false;
@@ -723,7 +723,7 @@ namespace linkerbot::arm {
                                 claims[axis] = 0;
                                 replies[axis] = sample->enabled == false;
                                 return axis == i;
-                            }, until);
+                            }, Clock::now() + window, window);
                         } catch (const can::TimeoutError &) {
                             timeout = std::current_exception();
                         } catch (...) {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <future>
 #include <stdexcept>
+#include <thread>
 
 using namespace linkerbot;
 using namespace std::chrono_literals;
@@ -242,6 +243,27 @@ namespace {
         }
     }
 
+    void delayed_stop_confirmation() {
+        Rig rig(ArmModel::A7);
+        rig.powered.fill(true);
+        std::promise<can::Message> first_status;
+        rig.bus->on_request(61, [&](const can::Message &q) {
+            auto replies = rig.reply(q);
+            if (q.data[0] == 0x2b) {
+                first_status.set_value(replies.at(0));
+                replies.clear();
+            }
+            return replies;
+        });
+        auto status = first_status.get_future();
+        auto stop = std::async(std::launch::async, [&] { rig.arm->disable_checked(Clock::now() + 1s); });
+        check(status.wait_for(1s) == std::future_status::ready, "first status request missing");
+        // Scalar drives share a one-second confirmation round, unlike Lite.
+        std::this_thread::sleep_for(150ms);
+        rig.bus->inject(status.get());
+        stop.get();
+    }
+
     void lite_stop_retries_only_unconfirmed_read() {
         Rig rig(ArmModel::A7Lite);
         rig.powered.fill(true);
@@ -462,6 +484,7 @@ int main() {
         missing_status(type);
         maintenance(type);
     }
+    delayed_stop_confirmation();
     lite_stop_retries_only_unconfirmed_read();
     interrupted();
     rollback_budget();
