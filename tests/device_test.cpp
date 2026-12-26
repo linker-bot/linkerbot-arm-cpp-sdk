@@ -315,6 +315,22 @@ namespace {
 
 int main() {
     {
+        arm::ArmState h75(ArmModel::H75, Side::kLeft);
+        can::Message temperature{};
+        temperature.id = 61;
+        temperature.data = {0x5f, 25, 0};
+        temperature.dlc = 3;
+        const auto sample = h75.consume(temperature, 1.);
+        check(sample && sample->temperature == 25., "H75 temperature missing");
+        temperature.data[1] = 80;
+        for (auto dlc : {4, 6, 7}) {
+            temperature.dlc = dlc;
+            check(!h75.consume(temperature, 2.), "H75 accepted a malformed temperature");
+        }
+        const auto latest = h75.latest(0);
+        check(latest.received_at_s == 1. && latest.temperature == 25., "malformed reply changed H75 state");
+    }
+    {
         using Plan = arm::FeedbackPlan;
         const auto lite = Plan::from_rates(ArmModel::A7Lite, 100, 0, 200);
         check(lite.combined == .005 && lite.registers.empty(), "Type2 must reuse temperature");

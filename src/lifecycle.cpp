@@ -648,14 +648,14 @@ namespace linkerbot::arm {
             const auto h75 = arm_.state_.drive(i) == Drive::H75;
             const auto budget = Clock::now() + window;
             const auto claim = send_batch({protocol::command(id, op)}, {}, budget);
-            return receive([&](auto order, const auto &f, const auto &) {
+            return receive([&](auto order, const auto &f, const auto &sample) {
                 if (order <= claim || f.id != id || f.is_extended || f.is_fd || f.is_brs ||
                     !f.is_rx.value_or(true) || f.format == can::FrameFormat::kFd ||
                     f.dlc < 2 || f.dlc > 8 || f.data[0] != op)
                     return false;
                 if (byte_reply) return true;
                 if (h75 && op == protocol::v1::temperature)
-                    return f.dlc == 2 || f.dlc == 3 || f.dlc == 5 || f.dlc == 8;
+                    return sample.has_value(); // ArmState validates the variable-width IQ8 reply.
                 if (f.dlc < 5) return false;
                 return h75 || std::isfinite(protocol::read_float({f.data[1], f.data[2], f.data[3], f.data[4]}));
             }, budget, window);

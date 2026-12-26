@@ -384,8 +384,12 @@ namespace linkerbot::arm {
             const auto op = f.data[0];
             if (op != protocol::v1::position && op != protocol::v1::velocity && op != (scales_[i] ? protocol::v1::current : protocol::v1::torque) && op != protocol::v1::temperature)
                 return {};
-            if (f.dlc < 5 && (!scales_[i] || op != protocol::v1::temperature))
+            if (scales_[i] && op == protocol::v1::temperature) {
+                if (f.dlc != 2 && f.dlc != 3 && f.dlc != 5 && f.dlc != 8)
+                    return {};
+            } else if (f.dlc < 5) {
                 return {};
+            }
             const double value = scales_[i] ? scales_[i]->sensor(op, f.data.data() + 1, f.dlc - 1)
                 : protocol::read_float({f.data[1], f.data[2], f.data[3], f.data[4]});
             auto &field = op == protocol::v1::position ? joint.angle : op == protocol::v1::velocity ? joint.velocity :
