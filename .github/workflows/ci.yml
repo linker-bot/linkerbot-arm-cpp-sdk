@@ -1,0 +1,38 @@
+name: Arm C++ CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: linker-bot/linkerbot-transport-cpp
+          ref: e4f54b2ef21a4bf407f208d24c6b254cf7b6b964
+          path: .ci/transport
+          persist-credentials: false
+      - name: Install Eigen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libeigen3-dev
+      - name: Build the SDK and offline tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DLINKERBOT_TRANSPORT_CPP="$GITHUB_WORKSPACE/.ci/transport" \
+            -DLINKERBOT_ARM_BUILD_TESTS=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Eigen3=ON \
+            -DLINKERBOT_ALLOW_DEPENDENCY_DOWNLOADS=OFF
+          cmake --build build --parallel 3
+      - name: Run offline protocol, motion and kinematics tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error
