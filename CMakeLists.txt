@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(linkerbot-arm-cpp VERSION 0.1.0 LANGUAGES CXX)
+project(linkerbot-arm-cpp VERSION 2.0.0 LANGUAGES CXX)
 
 set(_arm_top_level OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -10,8 +10,13 @@ if(NOT TARGET linkerbot::can)
     if(LINKERBOT_TRANSPORT_CPP)
         add_subdirectory("${LINKERBOT_TRANSPORT_CPP}" transport EXCLUDE_FROM_ALL)
     else()
-        find_package(linkerbot-transport CONFIG REQUIRED)
+        find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
     endif()
+endif()
+# A parent project or source checkout bypasses find_package's SameMinorVersion check.
+get_target_property(_arm_transport_version linkerbot::can LINKERBOT_TRANSPORT_VERSION)
+if(NOT _arm_transport_version MATCHES "^2[.]0[.][0-9]+$")
+    message(FATAL_ERROR "linkerbot-arm-cpp requires linkerbot-transport 2.0.x; found '${_arm_transport_version}'")
 endif()
 
 add_library(linkerbot-arm STATIC src/a7_lite.cpp src/device.cpp src/lifecycle.cpp
