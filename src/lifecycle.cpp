@@ -638,7 +638,8 @@ namespace linkerbot::arm {
             const auto claim = send_batch({protocol::lite_register(id, index)}, {}, budget);
             const auto frame = receive([&](auto order, const auto &frame, const auto &) {
                 const auto reply = protocol::lite_reply(id, frame);
-                return order > claim && reply && reply->index == index;
+                return order > claim && reply && reply->index == index &&
+                       std::isfinite(protocol::read_float(reply->value));
             }, budget, window);
             return protocol::read_float(protocol::lite_reply(id, frame)->value);
         }
@@ -845,7 +846,7 @@ namespace linkerbot::arm {
             result.parameters[i] = lifecycle::read_parameters(drive,
                 [&](uint16_t index) { return read(index, 1s); }, [&] {
                     const auto reply = io.scalar_read(i, read_enabled, 1s, true);
-                    if (h75 && reply.data[1] > 1)
+                    if (reply.data[1] > 1)
                         throw lifecycle::StateError("Motor " + std::to_string(state_.motor_id(i)) +
                             " returned invalid enable state " + std::to_string(reply.data[1]));
                     return reply.data[1] != 0;
@@ -858,7 +859,6 @@ namespace linkerbot::arm {
                 }
                 state_.set_ranges(i, result.ranges[i]);
             }
-            result.feedback[i] = state_.latest(i);
         }
         for (size_t i = 0; i < result.feedback.size(); ++i) {
             if (state_.drive(i) != Drive::P7V2) continue;
@@ -867,7 +867,16 @@ namespace linkerbot::arm {
             } catch (const can::TimeoutError &) {
                 throw lifecycle::StateError("Motor " + std::to_string(state_.motor_id(i)) + ": no complete FA feedback");
             }
-            result.feedback[i] = state_.latest(i);
+        }
+        // Reading another axis can also deliver a newer sample for this one.
+        // Project all axes only once the last startup exchange has completed.
+        for (size_t i = 0; i < result.feedback.size(); ++i) {
+            const auto sample = state_.latest(i);
+            if (!sample.angle || !sample.velocity || (!sample.current && !sample.torque) ||
+                !sample.temperature || !sample.enabled.has_value())
+                throw lifecycle::StateError("Motor " + std::to_string(state_.motor_id(i)) +
+                                            " has incomplete startup feedback");
+            result.feedback[i] = sample;
         }
         return result;
     }
