@@ -40,6 +40,10 @@ namespace linkerbot::arm::protocol {
         inline constexpr uint8_t write_position_kp = 0x12;
         inline constexpr uint8_t zero_current = 0x08;
         inline constexpr uint8_t h75_motion = 0x94;
+        inline constexpr uint8_t h75_voltage = 0x45;
+        inline constexpr uint8_t h75_current_scale = 0x53;
+        inline constexpr uint8_t h75_driver_temperature = 0x60;
+        inline constexpr uint8_t h75_alarm = 0xff;
         inline constexpr uint8_t brake = 0xf4;
         inline constexpr uint8_t save = 0x0d;
         inline constexpr uint8_t reset = 0xfe;
@@ -48,9 +52,23 @@ namespace linkerbot::arm::protocol {
 
     namespace lite {
         using MitFields = std::array<double, 5>;
-        inline constexpr std::array<std::pair<double, double>, 5> mit_limits{{
-            {-12.57, 12.57}, {-33., 33.}, {0., 500.}, {0., 5.}, {-14., 14.}
-        }};
+        // Private extended Type 1/2, newer firmware with 12.57 rad endpoints.
+        // These are codec ranges, not motion or gain recommendations.
+        using MitLimits = std::array<std::pair<double, double>, 5>;
+        constexpr MitLimits fields(double v, double kp, double kd, double torque) {
+            return {{{-12.57, 12.57}, {-v, v}, {0., kp}, {0., kd}, {-torque, torque}}};
+        }
+        inline constexpr auto rs03 = fields(20., 5000., 100., 60.);
+        inline constexpr auto rs02 = fields(44., 500., 5., 17.);
+        inline constexpr auto rs06 = fields(50., 5000., 100., 36.);
+        inline constexpr auto rs00 = fields(33., 500., 5., 14.);
+        inline constexpr std::array<MitLimits, 7> axis_limits{rs03, rs03, rs02, rs06, rs00, rs00, rs00};
+        inline constexpr auto mit_limits = rs00; // legacy binding only
+        std::optional<size_t> standard_axis(uint8_t motor);
+        // Classify routed frames independently of motor numbering. The cycle,
+        // status probes and joint cache must reject the same version replies.
+        bool is_feedback(const can::Message &frame) noexcept;
+        can::Message encode_mit(uint8_t motor, size_t axis, const MitFields &values);
         inline constexpr std::pair<double, double> hold_gains{20., 1.};
         double quantize(double value, double lo, double hi, double counts);
         void validate_mit(size_t axis, const MitFields &fields);
@@ -134,6 +152,10 @@ namespace linkerbot::arm::protocol {
     struct H75Feedback {
         double position, velocity, current; // measured amperes, not torque
     };
+    struct H75MotorFeedback {
+        double turns, velocity_fraction, current_fraction;
+    };
+    std::optional<H75MotorFeedback> h75_motor_feedback(const can::Message &frame);
     struct H75Scale {
         inline static constexpr std::array<double, 4> defaults{100., 6000., 33., 3.141592653589793};
         const double gear, rpm, current, velocity_scale;

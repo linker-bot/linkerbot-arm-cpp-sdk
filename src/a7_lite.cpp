@@ -40,8 +40,7 @@ namespace linkerbot::arm {
                 continue;
             }
             const auto [velocity, kp, kd, torque] = *mit[i];
-            protocol::lite::validate_mit(i, {value, velocity, kp, kd, torque});
-            frames[i] = protocol::mit(first_id_ + i, value, velocity, kp, kd, torque);
+            frames[i] = protocol::lite::encode_mit(first_id_ + i, i, {value, velocity, kp, kd, torque});
         }
         return frames;
     }
@@ -55,14 +54,19 @@ namespace linkerbot::arm {
 
     std::optional<A7LiteFeedback> A7LiteState::decode(const can::Message &frame,
                                                       double received_at_s) {
+        const auto axis = protocol::lite::standard_axis(static_cast<uint8_t>(frame.id >> 8));
+        if (!axis) return std::nullopt;
+        return decode_axis(frame, received_at_s, *axis);
+    }
+
+    std::optional<A7LiteFeedback> A7LiteState::decode_axis(const can::Message &frame,
+                                                          double received_at_s, size_t axis) {
+        if (axis >= protocol::lite::axis_limits.size() || !std::isfinite(received_at_s) ||
+            !protocol::lite::is_feedback(frame))
+            return std::nullopt;
         const auto type = frame.id >> 24;
         const auto id = static_cast<uint8_t>(frame.id >> 8);
         const bool master = (frame.id & 0xff) == protocol::lite::master_id;
-        if (!frame.is_extended || frame.is_fd || frame.is_brs || frame.dlc != 8 ||
-            frame.format == can::FrameFormat::kFd || !frame.is_rx.value_or(true) ||
-            !std::isfinite(received_at_s) ||
-            !((type == 2 && master) || type == protocol::lite::report_off))
-            return std::nullopt;
 
         const auto word = [&](size_t i) { return (frame.data[i] << 8) | frame.data[i + 1]; };
         A7LiteFeedback sample;
@@ -74,7 +78,9 @@ namespace linkerbot::arm {
         sample.type2_count += sample.type2;
         sample.received_at_s = received_at_s;
         const auto field = [&](size_t offset, size_t index) {
-            const auto [lo, hi] = protocol::lite::mit_limits[index];
+            // The 261023 manuals use the same per-joint scale for Type 2
+            // and Type 24. The latter never earns Type 2 feedback credit.
+            const auto [lo, hi] = protocol::lite::axis_limits[axis][index];
             return word(offset) / 65535.0 * (hi - lo) + lo;
         };
         sample.angle = field(0, 0);
@@ -86,14 +92,20 @@ namespace linkerbot::arm {
 
     std::optional<A7LiteFeedback> A7LiteState::consume(const can::Message &frame,
                                                        double received_at_s) {
-        auto sample = decode(frame, received_at_s);
-        if (!sample || sample->motor_id < first_id_ || sample->motor_id >= first_id_ + 7)
-            return std::nullopt;
-        const size_t index = sample->motor_id - first_id_;
+        const auto id = static_cast<uint8_t>(frame.id >> 8);
+        if (id < first_id_ || id >= first_id_ + 7) return std::nullopt;
+        const size_t index = id - first_id_;
+        auto sample = decode_axis(frame, received_at_s, index);
+        if (!sample) return std::nullopt;
         std::lock_guard lock(mutex_);
         auto &previous = latest_[index];
         if (previous.motor_id && received_at_s < previous.received_at_s)
             return std::nullopt;
+        // A Type24 report for a different master updates measurements only.
+        if (!sample->addressed_to_master) {
+            sample->drive_state = previous.drive_state;
+            sample->fault = previous.fault;
+        }
         sample->type2_count += previous.type2_count;
         previous = *sample;
         if (!complete_.sequence || received_at_s > complete_.joints[index].received_at_s)

@@ -12,18 +12,101 @@ namespace linkerbot::arm {
         using transport::Deadline;
         using transport::SendReceipt;
         constexpr size_t kJoints = 7;
+        constexpr std::array<uint8_t, 7> pro_status_ops{
+            protocol::v1::read_enabled, protocol::v1::read_mode, protocol::v1::h75_current_scale,
+            protocol::v1::h75_voltage, protocol::v1::temperature,
+            protocol::v1::h75_driver_temperature, protocol::v1::h75_alarm};
+
         // Discovery needs the distal protocol first: A7 and P7 share J1–J5.
         constexpr ArmLayout layouts[] = {
             {ArmModel::A7Lite, "a7_lite", "a7lite", Drive::A7Lite, Drive::A7Lite, .0001, "A7lite", 0, "a7_lite"},
             {ArmModel::P7, "p7", "p7", Drive::A7V1, Drive::P7V2, .0001, "P7", 0, "p7"},
             {ArmModel::A7, "a7", "a7", Drive::A7V1, Drive::A7V1, .0001, "A7", 0, "a7"},
             {ArmModel::H75, "h75", "h75", Drive::H75, Drive::H75, .0002, "H75", 2, "h75"},
+            {ArmModel::H75Pro, "h75_pro", nullptr, Drive::H75, Drive::H75, .0002, "H75Pro", 7, "h75_pro"},
         };
 
         double seconds(Deadline stamp) {
             return std::chrono::duration<double>(stamp.time_since_epoch()).count();
         }
 
+        // Project a complete sample, keeping the original motor units intact.
+        // Profile compensation applies only to commanded speeds.
+        void calibrate_pro(ArmSnapshot &sample, const H75ProCalibration &calibration) {
+            using Scale = protocol::H75Scale;
+            for (size_t i = 0; i < sample.joints.size(); ++i) {
+                auto &joint = sample.joints[i];
+                const auto &raw = *joint.h75_pro;
+                const auto ratio = calibration.motor_turns_per_joint_turn[i];
+                joint.angle = Scale::radians(*raw.motor_turns - calibration.motor_zero_turns[i], ratio);
+                joint.velocity = Scale::radians_s(*raw.velocity_fraction * Scale::defaults[1], ratio);
+                if (!std::isfinite(*joint.angle) || !std::isfinite(*joint.velocity))
+                    throw can::ValidationError("H75 Pro feedback overflows calibration");
+            }
+        }
+
+        bool consume_pro(JointFeedback &joint, const can::Message &f, double at) {
+            namespace reg = protocol::v1;
+            auto &pro = *joint.h75_pro;
+            auto &stamps = joint.motion_at_s;
+            const auto op = f.data[0];
+            if (op == reg::write_position && f.dlc == 2) {
+                pro.target_reply = f.data[1];
+                return true;
+            }
+            if (op == reg::h75_motion) {
+                const auto sample = protocol::h75_motor_feedback(f);
+                if (!sample) return false;
+                pro.motor_turns = sample->turns;
+                pro.velocity_fraction = sample->velocity_fraction;
+                joint.current = sample->current_fraction * pro.current_full_scale_a;
+                stamps.fill(at);
+                return true;
+            }
+            if (op == reg::position || op == reg::velocity || op == reg::current) {
+                if (f.dlc != 5) return false;
+                const auto value = protocol::read_iq24({f.data[1], f.data[2], f.data[3], f.data[4]});
+                if (op == reg::position) {
+                    pro.motor_turns = value;
+                    stamps[0] = at;
+                } else if (op == reg::velocity) {
+                    pro.velocity_fraction = value;
+                    stamps[1] = at;
+                } else {
+                    joint.current = value * pro.current_full_scale_a;
+                    stamps[2] = at;
+                }
+                return true;
+            }
+            if (op == reg::h75_alarm) {
+                if (f.dlc != 3 && f.dlc != 5) return false;
+                pro.alarm_at_s = at;
+                pro.alarm_bytes = f.dlc - 1;
+                pro.alarm = {};
+                std::copy_n(f.data.begin() + 1, pro.alarm_bytes, pro.alarm.begin());
+                return true;
+            }
+            if (f.dlc != 3) return false;
+            const int raw = f.data[1] * 256 + f.data[2];
+            const auto temperature = (raw >= 0x8000 ? raw - 0x10000 : raw) / 256.;
+            switch (op) {
+            case reg::temperature:
+                joint.temperature = temperature;
+                pro.temperature_at_s = at;
+                return true;
+            case reg::h75_driver_temperature: pro.driver_temperature_c = temperature; return true;
+            case reg::h75_voltage: pro.bus_voltage_v = raw / 1024.; return true;
+            case reg::h75_current_scale:
+                if (!raw) return false;
+                if (const auto scale = raw / 256.; scale != pro.current_full_scale_a) {
+                    pro.current_full_scale_a = scale;
+                    joint.current.reset();
+                    stamps[2].reset();
+                }
+                return true;
+            default: return false;
+            }
+        }
     } // namespace
 
     const ArmLayout &layout(ArmModel model) {
@@ -152,13 +235,15 @@ namespace linkerbot::arm {
 
     ArmState::ArmState(ArmModel model, Side side)
         : model_(model), first_id_(first_motor(side) + layout(model).id_offset) {
-        if (first_motor(side) + layout(model).id_offset + 6 > 255 || layout(model).brake_count > BrakeRevisions{}.size())
+        if (first_motor(side) + layout(model).id_offset + 6 > 255 || layout(model).brake_count > kJoints)
             throw can::ValidationError("Invalid arm layout");
         if (drive(0) == Drive::A7Lite)
             lite_.emplace(side, layout(model).id_offset);
         for (size_t i = 0; i < kJoints; ++i) {
             joints_[i].motor_id = motor_id(i);
-            if (drive(i) == Drive::H75)
+            if (model_ == ArmModel::H75Pro)
+                joints_[i].h75_pro.emplace();
+            else if (drive(i) == Drive::H75)
                 scales_[i].emplace();
         }
     }
@@ -192,6 +277,7 @@ namespace linkerbot::arm {
     }
 
     void ArmState::set_scale(size_t i, const protocol::H75Scale &scale) {
+        require_control();
         if (drive(i) != Drive::H75)
             throw can::ValidationError("Motor scale requires an H75 joint");
         std::lock_guard lock(mutex_);
@@ -225,6 +311,7 @@ namespace linkerbot::arm {
 
     ArmState::Frames ArmState::encode_positions(const Angles &angles, const Limits &limits,
                                                const A7LiteState::MitTargets &mit) const {
+        require_control();
         if (lite_)
             return lite_->encode_targets(angles, limits, mit);
         if (std::any_of(mit.begin(), mit.end(), [](const auto &entry) { return entry.has_value(); }))
@@ -294,6 +381,7 @@ namespace linkerbot::arm {
     }
 
     can::Message ArmState::enable_request(size_t i, bool enabled) const {
+        require_control();
         const auto id = motor_id(i);
         switch (drive(i)) {
         case Drive::A7Lite: return protocol::lite_command(id, enabled ? 3 : 4);
@@ -357,6 +445,7 @@ namespace linkerbot::arm {
         } else if (f.id != id) {
             return {};
         } else if (f.data[0] == protocol::v1::read_enabled) {
+            if (joint.h75_pro && (f.dlc != 2 || f.data[1] > 1)) return {};
             joint.enabled = f.data[1] == 1;
             if (f.data[1] > 1)
                 joint.enabled.reset();
@@ -364,8 +453,11 @@ namespace linkerbot::arm {
                 ++joint.disabled_revision;
             joint.status_at_s = at;
         } else if (f.data[0] == protocol::v1::read_mode) {
+            if (joint.h75_pro && f.dlc != 2) return {};
             joint.mode = f.data[1];
             joint.mode_at_s = at;
+        } else if (joint.h75_pro) {
+            if (!consume_pro(joint, f, at)) return {};
         } else if (type == Drive::H75 && f.data[0] == protocol::v1::h75_motion) {
             const auto q = scales_[i]->feedback(f);
             if (!q) return {};
@@ -408,7 +500,10 @@ namespace linkerbot::arm {
         double oldest = std::numeric_limits<double>::infinity();
         for (size_t i = 0; i < kJoints; ++i) {
             const auto &joint = joints_[i];
-            if (!joint.angle || !joint.velocity || (!joint.current && !joint.torque))
+            const bool position_and_speed = joint.h75_pro
+                ? joint.h75_pro->motor_turns && joint.h75_pro->velocity_fraction
+                : joint.angle && joint.velocity;
+            if (!position_and_speed || (!joint.current && !joint.torque))
                 return;
             for (size_t field = 0; field < 3; ++field) {
                 const auto stamp = joint.motion_at_s[field];
@@ -420,6 +515,7 @@ namespace linkerbot::arm {
         complete_.joints = joints_;
         complete_.captured_at_s = oldest;
         ++complete_.sequence;
+        if (pro_changed_) pro_changed_->notify();
     }
 
     void ArmState::restart_snapshots() {
@@ -440,8 +536,14 @@ namespace linkerbot::arm {
         return joints_.at(i);
     }
 
+    void ArmState::require_control() const {
+        if (model_ == ArmModel::H75Pro)
+            throw can::FaultedError("Use the H75 Pro checked lifecycle or calibrated motion API");
+    }
+
     void ArmState::require_ready(double now, double age, bool require_enabled, double after,
                                  const A7LiteState::MitTargets &mit, const BrakeRevisions *brakes) const {
+        require_control();
         if (!(age > 0 && std::isfinite(age) && std::isfinite(now)))
             throw can::ValidationError("Invalid feedback age");
         auto fresh = [=](std::optional<double> stamp) {
@@ -471,6 +573,12 @@ namespace linkerbot::arm {
         : session_(std::move(session)), state_(model, side) {
         if (!session_)
             throw can::ValidationError("Arm requires a device session");
+        if (model == ArmModel::H75Pro) {
+            state_.pro_changed_ = session_->device_notification();
+            auto &calibration = pro_calibration_.emplace();
+            calibration.motor_turns_per_joint_turn.fill(100.);
+            calibration.motor_zero_turns.fill(0.);
+        }
         generation_ = session_->generation();
         const auto rules = state_.routes();
         std::vector<uint32_t> ids;
@@ -493,6 +601,8 @@ namespace linkerbot::arm {
     }
 
     ArmDevice::~ArmDevice() {
+        disconnect_h75_pro_snapshots();
+        stop_pro_reader();
         lifetime_.cancel();
         cycle_->stop();
         inbox_->close();
@@ -510,12 +620,13 @@ namespace linkerbot::arm {
         state_.set_wrist(i, kp, kd, torque);
     }
 
-    void ArmDevice::check_route() const {
+    size_t ArmDevice::check_route() const {
         const auto health = inbox_->health();
         if (health.closed || health.generation != generation_)
             throw can::ClosedError("Arm route closed or generation changed");
         if (health.overflow)
             throw can::FaultedError("Arm feedback queue overflowed");
+        return health.pending;
     }
 
     std::unique_lock<std::timed_mutex> ArmDevice::admit(Deadline deadline) {
@@ -530,6 +641,8 @@ namespace linkerbot::arm {
     uint64_t ArmDevice::begin_stop() {
         const auto epoch = ++*stop_epoch_;
         session_->device_notification()->notify();
+        if (state_.pro_changed_ && state_.pro_changed_ != session_->notification())
+            session_->notification()->notify(); // Also interrupt a query awaiting a writer claim.
         cycle_->cancel_targets();
         return epoch;
     }
@@ -573,8 +686,14 @@ namespace linkerbot::arm {
     }
 
     std::optional<JointFeedback> ArmDevice::receive_until(Deadline deadline) {
+        const auto epoch = stop_epoch_->load();
+        if (state_.model() == ArmModel::H75Pro) {
+            const auto admission = admit(deadline);
+            const auto reader = lock_reader();
+            return receive_feedback(deadline, epoch);
+        }
         const auto reader = lock_reader();
-        return receive_feedback(deadline);
+        return receive_feedback(deadline, epoch);
     }
 
     std::unique_lock<std::mutex> ArmDevice::lock_reader() {
@@ -585,21 +704,110 @@ namespace linkerbot::arm {
     }
 
     std::optional<JointFeedback> ArmDevice::receive_feedback(
-        Deadline deadline, std::optional<uint64_t> after_claim) {
+        Deadline deadline, uint64_t epoch, uint8_t *opcode, std::optional<uint64_t> after_claim) {
+        const auto &changed = state_.pro_changed_;
         do {
-            const auto item = inbox_->receive_until(deadline);
+            const auto seen = changed ? changed->revision() : 0;
+            if (changed) {
+                require_pro_connected();
+                if (epoch != stop_epoch_->load()) throw can::FaultedError("Arm read interrupted by stop");
+            }
+            const auto item = changed ? inbox_->try_receive() : inbox_->receive_until(deadline);
             check_route();
-            if (!item)
-                break;
+            if (!item) {
+                if (!changed || !changed->wait_until(seen, deadline)) break;
+                continue;
+            }
             if (item->generation != generation_)
                 throw can::ClosedError("Arm feedback from another generation");
-            if (after_claim && item->received_order <= *after_claim)
+            if (after_claim && item->received_order <= *after_claim) {
+                // Fence the active motion sweep, not independent Pro status:
+                // an enable edge or alarm can arrive before the writer claim.
+                if (changed && item->message.data[0] != protocol::v1::h75_motion)
+                    (void)state_.consume(item->message, seconds(item->received_at));
                 continue;
+            }
             if (auto value = state_.consume(item->message, seconds(item->received_at))) {
+                if (opcode) *opcode = item->message.data[0];
                 return value;
             }
         } while (transport::Clock::now() < deadline);
         return {};
+    }
+
+    void ArmDevice::require_h75_pro() const {
+        if (state_.model() != ArmModel::H75Pro)
+            throw can::ValidationError("This operation requires the H75 Pro model");
+    }
+
+    void ArmDevice::require_pro_connected() const {
+        if (pro_disconnected_) throw can::ClosedError("H75 Pro connection is closing");
+    }
+
+    void ArmDevice::require_pro_motion() const {
+        require_pro_connected();
+        if (pro_halted_) throw can::FaultedError("Motion stopped; call resume before new motion");
+    }
+
+    uint64_t ArmDevice::send_read(std::vector<can::Message> frames, Deadline deadline, uint64_t epoch) {
+        if (!state_.pro_changed_) return wait_for_send(submit(std::move(frames), deadline), deadline);
+        require_pro_connected();
+        auto interrupted = [stop = stop_epoch_, epoch] { return stop->load() != epoch; };
+        auto ticket = submit(std::move(frames), deadline, false, interrupted);
+        try {
+            return wait_for_observed_send(ticket, deadline, interrupted);
+        } catch (const transport::CancelledError &) {
+            cancel_unclaimed(ticket);
+            require_pro_connected();
+            throw can::FaultedError("Arm read interrupted by stop");
+        } catch (...) {
+            cancel_unclaimed(ticket);
+            throw;
+        }
+    }
+
+    H75ProCalibration ArmDevice::h75_pro_calibration() const {
+        require_h75_pro();
+        std::lock_guard lock(state_.mutex_);
+        return *pro_calibration_;
+    }
+
+    void ArmDevice::apply_pro_calibration(const H75ProCalibration &calibration) {
+        // Writes also hold admission_, as do the lifecycle and motion readers.
+        // A re-projection changes the revision, never the physical sample time.
+        std::lock_guard lock(state_.mutex_);
+        pro_calibration_ = calibration;
+        if (state_.complete_.sequence) {
+            ++state_.complete_.sequence;
+            state_.pro_changed_->notify();
+        }
+    }
+
+    std::optional<ArmSnapshot> ArmDevice::h75_pro_snapshot(uint64_t after) const {
+        require_h75_pro();
+        if (pro_disconnected_) return {};
+        check_route();
+        std::lock_guard lock(state_.mutex_);
+        if (pro_reader_failure_) std::rethrow_exception(pro_reader_failure_);
+        if (state_.complete_.sequence <= after) return {};
+        auto sample = state_.complete_;
+        calibrate_pro(sample, *pro_calibration_);
+        return sample;
+    }
+
+    std::optional<ArmSnapshot> ArmDevice::wait_h75_pro_snapshot(uint64_t after, Deadline deadline) const {
+        require_h75_pro();
+        const auto &changed = state_.pro_changed_;
+        for (;;) {
+            const auto seen = changed->revision();
+            auto sample = h75_pro_snapshot(after);
+            if (sample || pro_disconnected_ || transport::Clock::now() >= deadline) return sample;
+            (void)changed->wait_until(seen, deadline);
+        }
+    }
+
+    void ArmDevice::disconnect_h75_pro_snapshots() noexcept {
+        if (state_.pro_changed_ && !pro_disconnected_.exchange(true)) state_.pro_changed_->notify();
     }
 
     uint64_t ArmDevice::wait_for_send(const SendReceipt &ticket, Deadline deadline) {
@@ -613,14 +821,28 @@ namespace linkerbot::arm {
         return *result.claimed_order;
     }
 
+    std::array<std::optional<uint8_t>, 7> ArmDevice::h75_pro_target_replies() const {
+        require_h75_pro();
+        const std::unique_lock admission(admission_, std::try_to_lock);
+        if (admission && !pro_disconnected_) {
+            const std::unique_lock reader(receiver_, std::try_to_lock);
+            if (reader) (void)drain_pro_feedback_locked();
+        }
+        std::array<std::optional<uint8_t>, 7> replies;
+        for (size_t i = 0; i < replies.size(); ++i)
+            replies[i] = state_.latest(i).h75_pro->target_reply;
+        return replies;
+    }
+
     ArmSnapshot ArmDevice::read_feedback(Deadline deadline) {
+        const auto epoch = stop_epoch_->load();
         const auto admission = admit(deadline);
         const auto reader = lock_reader();
         const auto since = seconds(transport::Clock::now());
         std::optional<uint64_t> after_claim;
         for (int attempt = 0; attempt < 2 && transport::Clock::now() < deadline; ++attempt) {
             if (polling_ != Polling::motion) {
-                const auto claim = wait_for_send(submit(state_.queries(), deadline), deadline);
+                const auto claim = send_read(state_.queries(), deadline, epoch);
                 // An asynchronous report can enter the inbox while our query
                 // waits behind another sender. Only the explicit sweep fences
                 // those reports; a periodic read still follows its own stream.
@@ -628,22 +850,143 @@ namespace linkerbot::arm {
             }
             const auto until = polling_ == Polling::motion || attempt ? deadline :
                 std::min(deadline, transport::Clock::now() + std::chrono::milliseconds(45));
-            while (transport::Clock::now() < until && receive_feedback(until, after_claim)) {
-                if (const auto sample = state_.snapshot(); sample && sample->captured_at_s >= since)
+            while (transport::Clock::now() < until && receive_feedback(until, epoch, nullptr, after_claim)) {
+                if (auto sample = state_.snapshot(); sample && sample->captured_at_s >= since) {
+                    if (pro_calibration_) calibrate_pro(*sample, *pro_calibration_);
                     return *sample;
+                }
             }
         }
         throw can::TimeoutError("Arm did not return motion feedback from all seven axes");
     }
 
+    std::array<JointFeedback, 7> ArmDevice::read_diagnostics(Deadline deadline) {
+        require_h75_pro();
+        const auto epoch = stop_epoch_->load();
+        const auto admission = admit(deadline);
+        const auto reader = lock_reader();
+        const auto since = seconds(transport::Clock::now());
+        std::array<uint8_t, kJoints> seen{};
+        auto remaining = kJoints * pro_status_ops.size();
+        // Keep each sweep within the batch budget. Some adapters retain
+        // their final replies; send one read-only sweep for missing data.
+        for (int attempt = 0; attempt < 2 && remaining && transport::Clock::now() < deadline; ++attempt) {
+            for (size_t op = 0; op < pro_status_ops.size(); ++op) {
+                std::vector<can::Message> frames;
+                for (size_t i = 0; i < kJoints; ++i)
+                    if (!(seen[i] & (1u << op)))
+                        frames.push_back(protocol::command(state_.motor_id(i), pro_status_ops[op]));
+                if (!frames.empty())
+                    send_read(std::move(frames), deadline, epoch);
+            }
+            const auto until = attempt ? deadline :
+                std::min(deadline, transport::Clock::now() + std::chrono::milliseconds(45));
+            uint8_t opcode{};
+            while (remaining && transport::Clock::now() < until) {
+                const auto axis = receive_feedback(until, epoch, &opcode);
+                if (!axis) break;
+                if (axis->received_at_s < since) continue;
+                const auto it = std::find(pro_status_ops.begin(), pro_status_ops.end(), opcode);
+                if (it == pro_status_ops.end()) continue;
+                const auto bit = 1u << (it - pro_status_ops.begin());
+                auto &mask = seen[axis->motor_id - state_.motor_id(0)];
+                if (mask & bit) continue;
+                mask |= bit;
+                --remaining;
+            }
+        }
+        if (remaining)
+            throw can::TimeoutError("H75 Pro did not return complete diagnostics from all seven axes");
+        std::array<JointFeedback, 7> axes;
+        for (size_t i = 0; i < axes.size(); ++i)
+            axes[i] = state_.latest(i);
+        return axes;
+    }
+
+    bool ArmDevice::drain_pro_feedback(size_t budget) {
+        const auto reader = lock_reader();
+        return drain_pro_feedback_locked(budget);
+    }
+
+    bool ArmDevice::drain_pro_feedback_locked(size_t budget) const {
+        const auto pending = check_route();
+        const auto count = budget ? std::min(budget, pending) : pending;
+        for (size_t i = 0; i < count; ++i) {
+            const auto packet = inbox_->try_receive();
+            if (!packet) break;
+            if (packet->generation != generation_)
+                throw can::ClosedError("H75 Pro route changed");
+            (void)state_.consume(packet->message, seconds(packet->received_at));
+        }
+        return pending > count;
+    }
+
+    void ArmDevice::run_pro_reader() {
+        using namespace std::chrono_literals;
+        const auto &changed = state_.pro_changed_;
+        try {
+            for (;;) {
+                const auto seen = changed->revision();
+                if (pro_reader_stop_) return;
+                auto until = Deadline::max();
+                if (check_route()) {
+                    // Active reads and transitions own both locks for their
+                    // complete exchange. Never steal replies or wait with a
+                    // lock held: stop_polling joins us under admission_.
+                    std::unique_lock admission(admission_, std::try_to_lock);
+                    if (admission) {
+                        if (drain_pro_feedback(3 * kJoints)) {
+                            admission.unlock();
+                            std::this_thread::yield();
+                            continue;
+                        }
+                    } else {
+                        // A transaction may release admission without another RX.
+                        until = transport::Clock::now() + 2ms;
+                    }
+                }
+                (void)changed->wait_until(seen, until);
+            }
+        } catch (...) {
+            std::lock_guard lock(state_.mutex_);
+            pro_reader_failure_ = std::current_exception();
+            changed->notify();
+        }
+    }
+
+    void ArmDevice::stop_pro_reader() {
+        if (!pro_reader_.joinable()) return;
+        pro_reader_stop_ = true;
+        state_.pro_changed_->notify();
+        pro_reader_.join();
+    }
+
+    void ArmDevice::update_pro_reader() {
+        if (state_.model() != ArmModel::H75Pro) return;
+        if (polling_ == Polling::off) return stop_pro_reader();
+        if (pro_reader_.joinable()) return;
+        pro_reader_stop_ = false;
+        try {
+            pro_reader_ = std::thread(&ArmDevice::run_pro_reader, this);
+        } catch (...) {
+            cycle_->stop_polling();
+            polling_ = Polling::off;
+            throw;
+        }
+    }
+
     void ArmDevice::start_polling(double period_s) {
         std::lock_guard lock(admission_);
+        require_pro_connected();
         check_route();
         ArmCycle::Targets tasks;
         for (const auto &frame : state_.queries())
             tasks.emplace_back(frame.id & 0xff, frame);
         cycle_->poll(tasks, period_s);
         polling_ = Polling::motion;
+        poll_current_ = true;
+        poll_temperature_ = false;
+        update_pro_reader();
     }
 
     void ArmDevice::configure_lite_report_off(Deadline deadline) {
@@ -674,6 +1017,11 @@ namespace linkerbot::arm {
         });
     }
 
+    void ArmDevice::start_h75_pro_polling(double joint_hz, double current_hz, double temperature_hz) {
+        require_h75_pro();
+        start_feedback_polling(joint_hz, current_hz, temperature_hz);
+    }
+
     void ArmDevice::start_feedback_polling(double joint_hz, double current_hz, double temperature_hz) {
         const auto plan = FeedbackPlan::from_rates(state_.model(), joint_hz, current_hz, temperature_hz);
         if (state_.drive(0) == Drive::A7Lite) {
@@ -682,6 +1030,7 @@ namespace linkerbot::arm {
             return;
         }
         std::lock_guard lock(admission_);
+        require_pro_connected();
         check_route();
         const auto start = seconds(transport::Clock::now());
         std::vector<transport::axis::Request> tasks;
@@ -708,12 +1057,16 @@ namespace linkerbot::arm {
         cycle_->replace(1, tasks);
         // A current/temperature-only plan still needs a separate motion sweep.
         polling_ = tasks.empty() ? Polling::off : plan.combined ? Polling::motion : Polling::auxiliary;
+        poll_current_ = joint_hz > 0 || current_hz > 0;
+        poll_temperature_ = temperature_hz > 0;
+        update_pro_reader();
     }
 
     void ArmDevice::stop_polling() {
         std::lock_guard lock(admission_);
         cycle_->stop_polling();
         polling_ = Polling::off;
+        stop_pro_reader();
     }
 
     std::map<int, std::map<std::string, uint64_t>> ArmDevice::poll_stats() const {
@@ -721,6 +1074,7 @@ namespace linkerbot::arm {
     }
 
     SendReceipt ArmDevice::request_enable(bool enabled, Deadline deadline) {
+        state_.require_control();
         const auto epoch = enabled ? ready_epoch() : begin_stop();
         const auto lock = admit(deadline);
         if (enabled) {
@@ -766,6 +1120,7 @@ namespace linkerbot::arm {
     SendReceipt ArmDevice::set_positions(const ArmState::Angles &angles,
                                          const ArmState::Limits &limits, Deadline deadline,
                                          double max_age_s, const A7LiteState::MitTargets &mit) {
+        state_.require_control();
         const auto epoch = ready_epoch();
         const auto lock = admit(deadline);
         check_route();

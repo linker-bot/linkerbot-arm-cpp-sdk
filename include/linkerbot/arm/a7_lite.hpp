@@ -53,8 +53,11 @@ namespace linkerbot::arm {
                                             const MitTargets &mit) const;
         [[nodiscard]] Frames report_off_queries() const;
 
-        // For callers owning a single-motor route instead of a full arm.
+        // Standalone decode infers J1..J7 from the standard IDs. With an
+        // offset route supply the zero-based joint index explicitly.
         static std::optional<A7LiteFeedback> decode(const can::Message &frame, double received_at_s);
+        static std::optional<A7LiteFeedback> decode_axis(const can::Message &frame,
+                                                        double received_at_s, size_t axis);
         std::optional<A7LiteFeedback> consume(const can::Message &frame, double received_at_s);
         [[nodiscard]] std::optional<A7LiteFeedback> latest(uint8_t motor_id) const;
         [[nodiscard]] std::optional<A7LiteSnapshot> snapshot(uint64_t after = 0) const;
