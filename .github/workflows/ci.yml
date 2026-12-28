@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: linker-bot/linkerbot-transport-cpp
-          ref: c2f54af6d1d522fdc91087126968d54afd175d63
+          ref: e2338be181aa4fe9500842c5c1994f5f3621b447
           path: .ci/transport
           persist-credentials: false
       - name: Install Eigen

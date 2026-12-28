@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-28
+
+- Build with Transport C++ 2.1.x (minimum 2.1.0) and rebuild downstream applications.
+- Recheck H75 Pro drive status when another register expires during a direct target's preflight reads. Keep the original target deadline.
+
 - Apply per-joint A7 Lite MIT ranges to shifted routes, including single-motor
   codecs with an explicit axis. Ignore version replies in scheduling and
   lifecycle checks, and preserve drive status on foreign Type24 reports.
@@ -19,7 +24,6 @@
 - Lock manually released H75 Pro brakes during an emergency stop if all drives are disabled; a normal stop preserves that manual release.
 - Select H75 Pro explicitly. Reserve brake settling time before changing state, recover indeterminate brake writes, and bound direct target lifetime from API entry.
 - Refresh only stale target status, consume queued echoes without issuing reads, distinguish requested stops from faults and enforce both drive and URDF speed limits.
-- Run the installed Arm regressions and shared CAN tests in the trusted CPython 3.12 Linux wheel job.
 
 ## [2.0.0] - 2026-12-26
 

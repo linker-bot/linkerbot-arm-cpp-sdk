@@ -11,7 +11,8 @@ C++ build with two simulated channels and an optional read-only SocketCAN run.
 
 ## Build and test without CAN hardware
 
-Arm SDK 2.0.0 requires Transport 2.0.x. To build with a matching local
+Arm SDK 2.1.0 requires Transport 2.1.x. Rebuild with matching headers and
+libraries after upgrading from 2.0. To build with a matching local
 `linkerbot-transport-cpp` checkout:
 
 ```sh
