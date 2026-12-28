@@ -2584,27 +2584,41 @@ namespace linkerbot::arm {
         if (pro_moving_ || !pro_brakes_released() || !pro_calibration_)
             throw can::FaultedError("H75 Pro targets require released brakes and an idle trajectory");
         const auto &cal = *pro_calibration_;
-        // A direct target has no trajectory watcher. Batch only the expired
-        // registers for the addressed axes; a fresh cache costs no extra frames.
-        unsigned enabled = 0, mode = 0, alarm = 0;
-        const auto cutoff = std::chrono::duration<double>((Clock::now() - pro_target_freshness).time_since_epoch()).count();
         ArmCycle::Targets frames;
         for (const auto &[joint, angle] : angles) {
             if (joint < 1 || joint > limits.size()) throw can::ValidationError("Expected J1 through J7");
             const auto i = joint - 1;
             if (!std::isfinite(angle) || !(limits[i].first <= angle && angle <= limits[i].second))
                 throw can::ValidationError("H75 Pro target outside joint limits");
-            const auto axis = state_.latest(i);
-            if (!axis.status_at_s || *axis.status_at_s <= cutoff) enabled |= 1u << i;
-            if (!axis.mode_at_s || *axis.mode_at_s <= cutoff) mode |= 1u << i;
-            if (!axis.h75_pro->alarm_bytes || axis.h75_pro->alarm_at_s <= cutoff) alarm |= 1u << i;
             const auto turns = cal.motor_zero_turns[i] +
                 protocol::H75Scale::motor_turns(angle, cal.motor_turns_per_joint_turn[i]);
-            frames.emplace_back(axis.motor_id, protocol::write(axis.motor_id, reg::write_position, protocol::iq24(turns)));
+            const auto id = state_.motor_id(i);
+            frames.emplace_back(id, protocol::write(id, reg::write_position, protocol::iq24(turns)));
         }
-        if (enabled) (void)io.pro_read(reg::read_enabled, enabled);
-        if (mode) (void)io.pro_read(reg::read_mode, mode);
-        if (alarm) (void)io.pro_read(reg::h75_alarm, alarm);
+        // Another register may expire while a read is in flight. Recheck
+        // under this transition's deadline, refreshing each field at most once.
+        constexpr std::array<uint8_t, 3> ops{reg::read_enabled, reg::read_mode, reg::h75_alarm};
+        std::array<unsigned, 3> refreshed{};
+        for (;;) {
+            const auto cutoff = std::chrono::duration<double>(
+                (Clock::now() - pro_target_freshness).time_since_epoch()).count();
+            std::array<unsigned, 3> missing{};
+            for (const auto &target : angles) {
+                const auto i = target.first - 1;
+                const auto axis = state_.latest(i);
+                if (!axis.status_at_s || *axis.status_at_s <= cutoff) missing[0] |= 1u << i;
+                if (!axis.mode_at_s || *axis.mode_at_s <= cutoff) missing[1] |= 1u << i;
+                if (!axis.h75_pro->alarm_bytes || axis.h75_pro->alarm_at_s <= cutoff) missing[2] |= 1u << i;
+            }
+            if (!(missing[0] | missing[1] | missing[2])) break;
+            for (size_t k = 0; k < ops.size(); ++k) {
+                if (!missing[k]) continue;
+                if (refreshed[k] & missing[k])
+                    throw can::TimeoutError("H75 Pro target or drive status expired");
+                (void)io.pro_read(ops[k], missing[k]);
+                refreshed[k] |= missing[k];
+            }
+        }
         if (!pro_brakes_released()) throw can::FaultedError("H75 Pro lost enable before target submission");
         for (const auto &target : angles) {
             const auto axis = state_.latest(target.first - 1);

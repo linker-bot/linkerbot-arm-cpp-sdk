@@ -570,6 +570,7 @@ namespace {
         std::atomic<bool> reset_clears_alarm{false};
         std::atomic<bool> lose_enable_at_start{false}, stream_started{false}, change_mode{false};
         std::atomic<bool> switch_during_hold{false};
+        std::atomic<bool> delay_j7_status{false};
         std::atomic<int> alarm_sweeps_to_disable{0};
         std::atomic<uint8_t> mute_during_motion{0};
         TransportRuntime runtime;
@@ -612,7 +613,10 @@ namespace {
                         std::copy_n(axis.position.begin(), 3, reply.data.begin() + 1);
                         return std::vector{reply};
                     }
-                    if (op == reg::read_enabled) return std::vector{wire::command(q.id, op, axis.enabled)};
+                    if (op == reg::read_enabled) {
+                        if (i == 6 && delay_j7_status.exchange(false)) std::this_thread::sleep_for(40ms);
+                        return std::vector{wire::command(q.id, op, axis.enabled)};
+                    }
                     if (op == reg::read_mode) return std::vector{wire::command(q.id, op, axis.mode)};
                     if (op == reg::reset && i == 6 && reset_clears_alarm) alarm = false;
                     if (op == reg::h75_alarm) {
@@ -804,6 +808,25 @@ namespace {
             alarm = false;
             check(!pro.h75_pro_enable_state(true, deadline()).first.back().h75_pro->has_alarm(),
                   "Pro alarm did not clear after a clean alarm reply");
+            if (side == Side::kRight) {
+                // Only status is stale at admission. Mode expires while waiting for status.
+                std::this_thread::sleep_for(510ms);
+                const auto before_refresh = peer->sent().size();
+                auto clean = wire::command(j7, reg::h75_alarm);
+                clean.dlc = 3;
+                const auto at = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+                check(pro.feedback_state().consume(wire::command(j7, reg::read_mode, 3), at - .47) &&
+                          pro.feedback_state().consume(clean, at), "could not stagger J7 drive feedback");
+                delay_j7_status = true;
+                auto target = pro.set_h75_pro_targets({{7, 0.}}, limits, false, deadline());
+                check(target.wait_until(deadline()).sent_frames == 1, "missing J7 target after status refresh");
+                const auto sent = peer->sent();
+                check(sent.size() == before_refresh + 3 && sent[before_refresh].data[0] == reg::read_enabled &&
+                          sent[before_refresh + 1].data[0] == reg::read_mode &&
+                          sent.back().data[0] == reg::write_position &&
+                          std::all_of(sent.end() - 3, sent.end(), [&](const auto &m) { return m.id == j7; }),
+                      "Pro must refresh only the expired J7 registers before sending the target");
+            }
             lose_enable_at_start = true;
             try {
                 pro.move_h75_pro_j(goal, limits, deadline());
