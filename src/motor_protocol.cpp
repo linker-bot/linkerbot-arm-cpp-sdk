@@ -274,13 +274,21 @@ namespace linkerbot::arm::protocol {
         }
     }
 
-    std::optional<H75Feedback> H75Scale::feedback(const can::Message &frame) const {
+    std::optional<H75MotorFeedback> h75_motor_feedback(const can::Message &frame) {
         if (!data_frame(frame) || frame.id > 0xff || frame.dlc != 8 || frame.data[0] != v1::h75_motion)
             return std::nullopt;
         const auto *d = frame.data.data();
-        return H75Feedback{radians(signed_be(d + 1, 3) / 65536.0, gear),
-                           radians_s(signed_be(d + 4, 2) * (rpm / 16384), gear),
-                           signed_be(d + 6, 2) * (current / 16384)};
+        return H75MotorFeedback{signed_be(d + 1, 3) / 65536.0,
+                                signed_be(d + 4, 2) / 16384.0,
+                                signed_be(d + 6, 2) / 16384.0};
+    }
+
+    std::optional<H75Feedback> H75Scale::feedback(const can::Message &frame) const {
+        const auto raw = h75_motor_feedback(frame);
+        if (!raw) return std::nullopt;
+        return H75Feedback{radians(raw->turns, gear),
+                           radians_s(raw->velocity_fraction * rpm, gear),
+                           raw->current_fraction * current};
     }
 
     uint32_t lite_id(uint8_t motor, uint8_t type) {

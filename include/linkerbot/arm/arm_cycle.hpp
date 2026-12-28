@@ -143,6 +143,19 @@ namespace linkerbot::arm {
             }
             return out;
         }
+        inline Feedback pro_feedback(const Frame &msg) noexcept {
+            auto out = register_feedback(msg);
+            if (!classic_rx(msg))
+                return out;
+            if (msg.data[0] == protocol::v1::read_enabled && (msg.dlc != 2 || msg.data[1] > 1))
+                out.fault.reset();
+            // An alarm edge immediately cancels unclaimed TX. ArmState keeps
+            // the alarm body independently of subsequent enable replies.
+            if (msg.data[0] == protocol::v1::h75_alarm && (msg.dlc == 3 || msg.dlc == 5) &&
+                std::any_of(msg.data.begin() + 1, msg.data.begin() + msg.dlc, [](auto v) { return v; }))
+                out.fault = true;
+            return out;
+        }
         inline Feedback extended_feedback(const Frame &msg) noexcept {
             Feedback out{static_cast<int>((msg.id >> 8) & 0xff), {}, false};
             const auto type = msg.id >> 24;
@@ -162,6 +175,7 @@ namespace linkerbot::arm {
         }
         inline constexpr auto no_hold = +[](int) noexcept { return false; };
         inline constexpr Protocol registers{0x7ffu, false, false, register_feedback, no_hold, 0};
+        inline constexpr Protocol pro_registers{0x7ffu, false, false, pro_feedback, no_hold, 0};
         inline constexpr Protocol extended{0xff00u, true, true, extended_feedback, no_hold, 0};
         template <bool (*Held)(int) noexcept>
         inline constexpr Protocol mixed{0x7ffu, false, false,
@@ -181,6 +195,7 @@ namespace linkerbot::arm {
         static bool held_drive(int id) noexcept { return id % 10 >= 6; }
 
         static transport::axis::Protocol wire_protocol(std::string_view model) {
+            if (model == "h75_pro") return feedback_detail::pro_registers;
             switch (drive_from_name(model)) {
             case protocol::Drive::A7Lite: return feedback_detail::extended;
             case protocol::Drive::P7V2: return feedback_detail::mixed<held_drive>;
@@ -222,7 +237,8 @@ namespace linkerbot::arm {
         }
 
         transport::SendReceipt send(const Targets &targets, transport::Deadline deadline,
-                                    std::function<bool()> cancelled = {}) {
+                                    std::function<bool()> cancelled = {}, bool latest = false,
+                                    std::optional<std::chrono::microseconds> age_limit = {}) {
             std::vector<int> ids;
             transport::MessageBatch batch;
             for (const auto &[id, frame] : targets) {
@@ -231,6 +247,11 @@ namespace linkerbot::arm {
             }
             transport::SendOptions options;
             options.cancel_before_claim = std::move(cancelled);
+            if (latest) {
+                options.policy = transport::SendPolicy::latest;
+                options.family = "arm-position";
+            }
+            options.max_pending_age = age_limit;
             options.deadline = deadline;
             options.deadline_policy = transport::DeadlinePolicy::kDispatchStart;
             transport::SendReceipt ticket;

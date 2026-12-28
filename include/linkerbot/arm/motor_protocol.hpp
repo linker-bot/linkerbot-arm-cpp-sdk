@@ -40,6 +40,10 @@ namespace linkerbot::arm::protocol {
         inline constexpr uint8_t write_position_kp = 0x12;
         inline constexpr uint8_t zero_current = 0x08;
         inline constexpr uint8_t h75_motion = 0x94;
+        inline constexpr uint8_t h75_voltage = 0x45;
+        inline constexpr uint8_t h75_current_scale = 0x53;
+        inline constexpr uint8_t h75_driver_temperature = 0x60;
+        inline constexpr uint8_t h75_alarm = 0xff;
         inline constexpr uint8_t brake = 0xf4;
         inline constexpr uint8_t save = 0x0d;
         inline constexpr uint8_t reset = 0xfe;
@@ -134,6 +138,10 @@ namespace linkerbot::arm::protocol {
     struct H75Feedback {
         double position, velocity, current; // measured amperes, not torque
     };
+    struct H75MotorFeedback {
+        double turns, velocity_fraction, current_fraction;
+    };
+    std::optional<H75MotorFeedback> h75_motor_feedback(const can::Message &frame);
     struct H75Scale {
         inline static constexpr std::array<double, 4> defaults{100., 6000., 33., 3.141592653589793};
         const double gear, rpm, current, velocity_scale;
