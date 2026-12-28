@@ -3,6 +3,7 @@
 #include <linkerbot/arm/a7_lite.hpp>
 #include <linkerbot/arm/motor_protocol.hpp>
 #include <linkerbot/arm/kinematics.hpp>
+#include <linkerbot/can/errors.hpp>
 
 #include <atomic>
 #include <exception>
@@ -17,6 +18,12 @@ namespace linkerbot::arm {
     enum class ControlMode { PP, MIT, CSP, Current };
     enum class P7Flash { PTM, CurrentLoop };
     class ArmCycle;
+
+    // Preserve existing FaultedError handlers while distinguishing a requested
+    // cancellation from a drive alarm or an unconfirmed brake operation.
+    struct MotionStopped : can::FaultedError {
+        using can::FaultedError::FaultedError;
+    };
 
     // Wire, discovery and resource names are deliberately independent. A null
     // discovery name marks variants whose probe is indistinguishable.
@@ -99,6 +106,8 @@ namespace linkerbot::arm {
         double received_at_s = 0; // Last accepted packet of any kind.
         // The motor-side Pro position and normalized speed are not joint angles.
         std::optional<H75ProFeedback> h75_pro;
+        // Earliest expiry across the three independent Pro position permits.
+        [[nodiscard]] transport::Deadline pro_target_valid_until() const;
     };
 
     struct ArmSnapshot {
@@ -324,12 +333,19 @@ namespace linkerbot::arm {
         [[nodiscard]] ArmState::Angles read_h75_pro_currents(transport::Deadline deadline);
         [[nodiscard]] ArmState::Angles read_h75_pro_velocities(transport::Deadline deadline);
         [[nodiscard]] ArmState::Angles read_h75_pro_temperatures(transport::Deadline deadline);
+        // Drain already received feedback if the route is idle. Never send or
+        // wait behind an active exchange; these echoes are diagnostic only.
         [[nodiscard]] std::array<std::optional<uint8_t>, 7> h75_pro_target_replies() const;
+        // Reserve more than 150 ms for a brake lock. A stop retries an
+        // uncertain write, but a rejected budget leaves the prior state intact.
         void lock_h75_pro_brakes(transport::Deadline deadline);
         void stop_h75_pro_motion(transport::Deadline deadline);
         void emergency_stop_h75_pro(transport::Deadline deadline);
         void resume_h75_pro(transport::Deadline deadline);
         [[nodiscard]] bool h75_pro_software_stopped() const noexcept { return pro_halted_.load(); }
+        [[nodiscard]] bool h75_pro_stop_pending() const noexcept {
+            return resolved_stop_.load() != stop_epoch_->load();
+        }
         void shutdown_h75_pro(transport::Deadline deadline);
         [[nodiscard]] bool h75_pro_moving() const noexcept { return pro_moving_.load(); }
         // Capture before queuing work. A stop invalidates even commands which
@@ -341,9 +357,13 @@ namespace linkerbot::arm {
         void release_pro(transport::Deadline deadline, std::optional<uint64_t> expected_epoch = {});
         // Keys are joint numbers J1..J7. Only full batches replace pending
         // full batches; partial updates preserve the order of the FIFO.
+        // Refresh missing/expired enable, mode and alarm data for addressed
+        // drives only. No target can start after that evidence expires (500 ms).
         transport::SendReceipt set_h75_pro_targets(const std::map<size_t, double> &angles,
             const ArmState::Limits &limits, bool latest, transport::Deadline deadline,
             std::optional<uint64_t> expected_epoch = {});
+        // Maximum age from the target call, including admission and reads.
+        // nullopt removes this extra budget, not the drive-status requirement.
         void set_h75_pro_target_age(std::optional<int64_t> microseconds);
         struct TargetHealth {
             size_t accepted = 0, dispatched = 0, superseded = 0, failed = 0, expired = 0;
@@ -352,6 +372,8 @@ namespace linkerbot::arm {
         [[nodiscard]] TargetHealth h75_pro_target_health();
         // Profiles contain joint speed, acceleration and braking. Each row
         // accepts one common value, seven axis values, or no override.
+        // Velocity must meet the motor and URDF limits (J3/J4: 1.83 rad/s,
+        // remaining axes: 3.14 rad/s) on both sides and for either gear sign.
         void move_h75_pro_j(const ArmState::Angles &goal, const ArmState::Limits &limits,
                             transport::Deadline deadline, planning::Profiles profiles = {},
                             std::optional<uint64_t> expected_epoch = {});
@@ -394,7 +416,7 @@ namespace linkerbot::arm {
         void apply_pro_calibration(const H75ProCalibration &calibration);
         // Requires admission_. A zero budget drains only the current backlog.
         bool drain_pro_feedback(size_t budget = 0);
-        bool drain_pro_feedback_locked(size_t budget = 0);
+        bool drain_pro_feedback_locked(size_t budget = 0) const;
         void update_pro_reader();
         void stop_pro_reader();
         void run_pro_reader();
@@ -426,7 +448,11 @@ namespace linkerbot::arm {
         bool pro_brakes_released() const;
         uint64_t begin_pro_stop(bool latch = false);
         void stop_pro_motion(transport::Deadline deadline, bool latch);
-        using ProPath = std::pair<size_t, std::function<planning::Joints(size_t)>>;
+        struct ProPath {
+            size_t count = 0;
+            std::function<planning::Joints(size_t)> point;
+            bool straight_joints = false;
+        };
         void move_pro(transport::Deadline deadline, const ArmState::Limits &limits,
                       planning::Profiles &profiles, std::optional<uint64_t> expected_epoch,
                       const std::optional<ArmState::Angles> &current_angles,
@@ -440,17 +466,18 @@ namespace linkerbot::arm {
         std::shared_ptr<transport::DeviceSession> session_;
         std::shared_ptr<transport::RouteInbox> inbox_;
         uint64_t generation_;
-        ArmState state_;
+        mutable ArmState state_; // A const diagnostic read may refresh the feedback cache.
         std::unique_ptr<ArmCycle> cycle_;
         transport::CancellationSource lifetime_;
         transport::CancellationSource lifecycle_writes_;
-        std::timed_mutex admission_;
-        std::mutex receiver_;
+        mutable std::timed_mutex admission_;
+        mutable std::mutex receiver_;
         void record_pro_target(const transport::SendReceipt &receipt);
         void wait_pro_targets(transport::Deadline deadline);
         void collect_pro_results();
         std::mutex pro_targets_mutex_;
-        std::optional<std::chrono::microseconds> pro_target_age_;
+        // Read before acquiring admission so waiting for another call counts.
+        std::atomic<int64_t> pro_target_age_us_{0};
         TargetHealth pro_target_health_;
         std::vector<transport::SendReceipt> pro_pending_;
         // The writer can outlive this object. Its claim checks read only the

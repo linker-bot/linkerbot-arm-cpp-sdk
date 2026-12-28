@@ -824,6 +824,11 @@ namespace linkerbot::arm {
 
     std::array<std::optional<uint8_t>, 7> ArmDevice::h75_pro_target_replies() const {
         require_h75_pro();
+        const std::unique_lock admission(admission_, std::try_to_lock);
+        if (admission && !pro_disconnected_) {
+            const std::unique_lock reader(receiver_, std::try_to_lock);
+            if (reader) (void)drain_pro_feedback_locked();
+        }
         std::array<std::optional<uint8_t>, 7> replies;
         for (size_t i = 0; i < replies.size(); ++i)
             replies[i] = state_.latest(i).h75_pro->target_reply;
@@ -904,7 +909,7 @@ namespace linkerbot::arm {
         return drain_pro_feedback_locked(budget);
     }
 
-    bool ArmDevice::drain_pro_feedback_locked(size_t budget) {
+    bool ArmDevice::drain_pro_feedback_locked(size_t budget) const {
         const auto pending = check_route();
         const auto count = budget ? std::min(budget, pending) : pending;
         for (size_t i = 0; i < count; ++i) {

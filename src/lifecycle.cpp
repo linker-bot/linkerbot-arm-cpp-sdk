@@ -416,8 +416,15 @@ namespace linkerbot::arm {
         constexpr auto pro_brake_settle = 150ms;
         constexpr auto pro_watch_period = 100ms;
         constexpr auto pro_watch_timeout = 3 * pro_watch_period;
+        constexpr auto pro_target_freshness = 500ms;
         constexpr double tau = 6.2831853071795864769;
         constexpr uint64_t pro_stream = 1, pro_watch = 2; // Separate from the normal polling owner.
+
+        Deadline pro_lock_deadline(Deadline deadline) {
+            if (deadline <= Clock::now() + pro_brake_settle)
+                throw can::TimeoutError("Insufficient H75 Pro brake settling time");
+            return deadline - pro_brake_settle;
+        }
 
         uint8_t mode_byte(Drive type, ControlMode mode) {
             if (const auto code = mode_value(type, mode)) return *code;
@@ -531,8 +538,10 @@ namespace linkerbot::arm {
             check();
             const auto count = frames.size();
             const auto until = std::min(deadline_, budget);
+            // Stops bypass the normal admission epoch, not the explicit
+            // drive interlock guarding a measured hold.
             auto ticket = arm_.submit(std::move(frames), until, stopping_,
-                                      stopping_ || read_only_ ? Guard{} : arm_.guard(std::move(interlock)));
+                                      stopping_ || read_only_ ? std::move(interlock) : arm_.guard(std::move(interlock)));
             try {
                 // The same notification wakes on stop, primary RX and TX
                 // completion, even if physical I/O is still blocked.
@@ -693,12 +702,7 @@ namespace linkerbot::arm {
             for (size_t i = 0; i < 7; ++i)
                 if (mask & (1u << i))
                     commands.push_back(protocol::command(arm_.state_.motor_id(i), op, value));
-            auto until = deadline_;
-            if (op == reg::brake && !value) {
-                until -= pro_brake_settle;
-                if (Clock::now() >= until)
-                    throw can::TimeoutError("Insufficient H75 Pro brake settling time");
-            }
+            const auto until = op == reg::brake && !value ? pro_lock_deadline(deadline_) : deadline_;
             send_batch(std::move(commands), std::move(interlock), until);
         }
 
@@ -726,8 +730,15 @@ namespace linkerbot::arm {
             } catch (const can::TimeoutError &) {
                 // Some adapters delay their final replies until the next
                 // query. Retry only missing reads, never a state write.
-                probe();
-                collect(205ms);
+                try {
+                    probe();
+                    collect(205ms);
+                } catch (const can::TimeoutError &error) {
+                    std::string ids;
+                    for (size_t i = 0; i < axes.size(); ++i)
+                        if (missing & (1u << i)) ids += " " + std::to_string(arm_.state_.motor_id(i));
+                    throw can::TimeoutError("Missing H75 Pro reply from CAN ID" + ids, error.system_error());
+                }
             }
             return axes;
         }
@@ -740,15 +751,37 @@ namespace linkerbot::arm {
             return turns;
         }
 
-        void pro_hold(Guard interlock = {}) {
+        void pro_hold(Guard interlock = {}, unsigned expected_mode = 0,
+                      const transport::axis::ModeSnapshot &modes = {}) {
+            const auto check_mode = [&] {
+                if (modes)
+                    for (size_t i = 0; i < 7; ++i)
+                        arm_.cycle_->require_mode(arm_.state_.motor_id(i), expected_mode, modes);
+            };
             const auto turns = pro_turns();
+            check_mode();
             std::vector<can::Message> frames;
-            for (size_t i = 0; i < turns.size(); ++i)
+            for (size_t i = 0; i < turns.size(); ++i) {
+                // A status change can arrive with the position reads. The
+                // pre-enable reference is intentionally sent while disabled.
+                if (expected_mode) {
+                    const auto axis = arm_.state_.latest(i);
+                    if (axis.mode != expected_mode || axis.pro_target_valid_until() <= Clock::now())
+                        throw can::FaultedError("H75 Pro hold not confirmed on CAN ID " +
+                                                std::to_string(axis.motor_id));
+                }
                 // IQ24 words are exactly representable in double, so this
                 // preserves every bit of the 0x06 response.
                 frames.push_back(protocol::write(arm_.state_.motor_id(i), reg::write_position,
                                                 protocol::iq24(turns[i])));
-            send_batch(std::move(frames), std::move(interlock));
+            }
+            try {
+                send_batch(std::move(frames), std::move(interlock));
+            } catch (const can::FaultedError &) {
+                check_mode(); // Report the axis if the TX claim guard vetoed this hold.
+                throw;
+            }
+            check_mode();
         }
 
         void pro_check_alarm() {
@@ -791,12 +824,19 @@ namespace linkerbot::arm {
             throw can::FaultedError("H75 Pro mode readback failed");
         }
 
-        void pro_check_position_mode(bool csp = false) {
+        unsigned pro_check_position_mode(bool csp = false) {
             const auto axes = pro_read(reg::read_mode);
             const auto mode = axes[0].mode;
-            if ((mode != 3 && (csp || mode != 6)) ||
-                std::any_of(axes.begin(), axes.end(), [=](const auto &a) { return a.mode != mode; }))
-                throw can::FaultedError("H75 Pro requires all drives in one PP or CSP mode");
+            for (const auto &axis : axes) {
+                if (axis.mode != 3 && (csp || axis.mode != 6))
+                    throw can::FaultedError("H75 Pro position mode not confirmed on CAN ID " +
+                                            std::to_string(axis.motor_id));
+                if (axis.mode != mode)
+                    throw can::FaultedError("H75 Pro requires all drives in one PP or CSP mode; CAN ID " +
+                                            std::to_string(axes[0].motor_id) + " differs from CAN ID " +
+                                            std::to_string(axis.motor_id));
+            }
+            return *mode;
         }
 
         void disable(const lifecycle::Axes &axes) {
@@ -1662,8 +1702,7 @@ namespace linkerbot::arm {
 
     void ArmDevice::disable_checked(Deadline deadline) {
         if (state_.model() == ArmModel::H75Pro) {
-            if (deadline <= Clock::now() + pro_brake_settle)
-                throw can::TimeoutError("Insufficient H75 Pro brake settling time");
+            (void)pro_lock_deadline(deadline);
             const auto epoch = begin_pro_stop();
             Transition io(*this, deadline, epoch);
             disable_pro(io);
@@ -1737,8 +1776,9 @@ namespace linkerbot::arm {
             io.pro_confirm_enabled(true);
             io.pro_check_position_mode(true);
             io.pro_check_alarm();
-            auto guard = cycle_->motion_guard(0xff);
-            io.pro_hold(guard);
+            const auto modes = cycle_->mode_snapshot();
+            auto guard = cycle_->motion_guard(0xff, modes);
+            io.pro_hold(guard, 3, modes);
             io.pro_confirm_enabled(true);
             io.pro_check_position_mode(true);
             io.pro_check_alarm();
@@ -1762,10 +1802,11 @@ namespace linkerbot::arm {
         io.pro_admit(expected_epoch);
         const auto enabled = io.pro_enabled();
         io.pro_check_alarm();
+        unsigned mode = 0;
         if (enabled) {
             if (enabled != 0x7f)
                 throw can::FaultedError("H75 Pro enable states differ between axes");
-            io.pro_check_position_mode();
+            mode = io.pro_check_position_mode();
         }
         if (pro_brakes_released()) return;
         io.reserve_pro_rollback();
@@ -1773,8 +1814,9 @@ namespace linkerbot::arm {
             Guard guard;
             if (enabled) {
                 if (pro_brakes_ != ProBrake::Locked) send_pro_brake(io, false);
-                guard = cycle_->motion_guard(0xff);
-                io.pro_hold(guard);
+                const auto modes = cycle_->mode_snapshot();
+                guard = cycle_->motion_guard(0xff, modes);
+                io.pro_hold(guard, mode, modes);
                 io.pro_confirm_enabled(true);
                 io.pro_check_position_mode();
                 io.pro_check_alarm();
@@ -1813,6 +1855,9 @@ namespace linkerbot::arm {
 
     void ArmDevice::lock_h75_pro_brakes(Deadline deadline) {
         require_h75_pro();
+        // An impossible budget is not a stop attempt. Keep the release
+        // evidence and epoch intact so a subsequent stop can still hold.
+        (void)pro_lock_deadline(deadline);
         const auto epoch = begin_pro_stop();
         Transition io(*this, deadline, epoch);
         send_pro_brake(io, false);
@@ -1831,16 +1876,45 @@ namespace linkerbot::arm {
         require_h75_pro();
         const auto epoch = begin_pro_stop(latch);
         Transition io(*this, deadline, epoch);
-        if (pro_brakes_ == ProBrake::Released) {
+        if (pro_brakes_ == ProBrake::Unknown && pro_needs_stop_) {
+            // A partially dispatched transition is not evidence of a lock.
+            // Do not take over a session that has only performed reads.
+            send_pro_brake(io, false);
+        } else if (pro_brakes_ == ProBrake::Released) {
             io.reserve_pro_rollback();
+            bool lock = false;
             try {
-                if (io.pro_enabled()) io.pro_hold();
+                const auto enabled = io.pro_enabled();
+                if (enabled) {
+                    for (size_t i = 0; i < 7; ++i)
+                        if (!(enabled & (1u << i)))
+                            throw can::FaultedError("H75 Pro cannot hold disabled CAN ID " +
+                                                    std::to_string(state_.motor_id(i)));
+                    const auto modes = cycle_->mode_snapshot();
+                    auto guard = cycle_->motion_guard(0xff, modes);
+                    const auto mode = io.pro_check_position_mode();
+                    io.pro_check_alarm();
+                    io.pro_hold(std::move(guard), mode, modes);
+                } else lock = latch; // Preserve an ordinary, disabled manual release.
             } catch (...) {
                 const auto failure = std::current_exception();
                 io.rollback(deadline);
-                send_pro_brake(io, false);
+                try {
+                    send_pro_brake(io, false);
+                } catch (const std::exception &e) {
+                    try {
+                        std::rethrow_exception(failure);
+                    } catch (const std::exception &hold) {
+                        std::throw_with_nested(can::FaultedError(
+                            std::string(hold.what()) + "; H75 Pro brake lock failed: " + e.what()));
+                    }
+                }
                 if (resolved_stop_ + 1 == epoch) resolved_stop_ = epoch;
-                std::rethrow_exception(failure);
+                throw;
+            }
+            if (lock) {
+                io.rollback(deadline);
+                send_pro_brake(io, false);
             }
         }
         if (resolved_stop_ + 1 == epoch) resolved_stop_ = epoch;
@@ -1884,6 +1958,7 @@ namespace linkerbot::arm {
         if (refresh) {
             (void)io.pro_read(reg::read_enabled);
             (void)io.pro_read(reg::h75_alarm);
+            (void)io.pro_read(reg::read_mode);
         }
         std::array<JointFeedback, 7> axes;
         for (size_t i = 0; i < axes.size(); ++i) axes[i] = state_.latest(i);
@@ -1988,9 +2063,13 @@ namespace linkerbot::arm {
                 // H75 applies compensation only to the velocity bound. A
                 // negative calibration reverses direction, never the limit.
                 const auto compensation = i == 0 ? Scale::defaults[3] : 1.;
-                for (size_t j = 0; j < maxima.size(); ++j)
+                for (size_t j = 0; j < maxima.size(); ++j) {
                     maxima[j] = Scale::profile_value(1., std::abs(calibration.motor_turns_per_joint_turn[j]),
                                                    Scale::defaults[1], compensation);
+                    // Both Pro URDFs specify the same joint velocity limits.
+                    // A signed gear override may tighten, never relax them.
+                    if (i == 0) maxima[j] = std::min(maxima[j], j == 2 || j == 3 ? 1.83 : 3.14);
+                }
                 auto &row = profiles[i];
                 if (row.empty()) {
                     for (const auto cap : maxima) row.push_back(std::min(cap, defaults[i]));
@@ -2014,14 +2093,24 @@ namespace linkerbot::arm {
             if (!std::isfinite(goal[i]) || !(limits[i].first <= goal[i] && goal[i] <= limits[i].second))
                 throw can::ValidationError("H75 Pro goal is outside joint limits");
         move_pro(deadline, limits, profiles, expected_epoch, {}, [&](const auto &start, const auto &) {
-            auto trajectory = planning::JointTrajectory::synchronized(start, joints(goal), profiles, pro_period);
+            // Keep a small planning reserve for recovery after a late tick.
+            // Actual progress is constrained by the full elapsed-time profile.
+            auto planning_limits = profiles;
+            for (auto &braking : planning_limits[2]) braking *= .98;
+            auto trajectory = planning::JointTrajectory::synchronized(start, joints(goal), planning_limits, pro_period);
+            constexpr size_t max_points = 100000;
+            const auto budget = std::chrono::duration<double>(deadline - Clock::now()).count();
+            // Preserve single-step moves and fall back to the original plan
+            // when the extra samples would consume the caller's budget.
+            if (trajectory.size() == 2 || trajectory.size() > max_points || trajectory.size() * pro_period > budget)
+                trajectory = planning::JointTrajectory::synchronized(start, joints(goal), profiles, pro_period);
             // Keep preflight bounded, including an unbounded deadline. Sample
             // again on demand rather than retaining every seven-axis waypoint.
-            if (trajectory.size() > 100000)
+            if (trajectory.size() > max_points)
                 throw can::ValidationError("MoveJ exceeds the 100000-waypoint planning capacity; no targets sent");
             if (trajectory.duration() > std::chrono::duration<double>(deadline - Clock::now()).count())
                 throw can::TimeoutError("H75 Pro MoveJ cannot finish before its deadline");
-            return ProPath{trajectory.size(), [path = std::move(trajectory)](size_t i) { return path.point(i); }};
+            return ProPath{trajectory.size(), [path = std::move(trajectory)](size_t i) { return path.point(i); }, true};
         });
     }
 
@@ -2062,6 +2151,14 @@ namespace linkerbot::arm {
         require_h75_pro();
         uint64_t epoch;
         Deadline watch_start;
+        unsigned position_mode;
+        transport::axis::ModeSnapshot modes;
+        // Both PP and CSP are valid in isolation. A trajectory must keep
+        // the same mode on all seven axes, even if a new mode is also valid.
+        const auto check_mode = [&] {
+            for (size_t i = 0; i < 7; ++i)
+                cycle_->require_mode(state_.motor_id(i), position_mode, modes);
+        };
         struct ResetMoving {
             std::atomic<bool> *flag = nullptr;
             ~ResetMoving() { if (flag) *flag = false; }
@@ -2078,7 +2175,9 @@ namespace linkerbot::arm {
             resolve_pro_profiles(profiles, *pro_calibration_);
             wait_pro_targets(deadline);
             io.pro_confirm_enabled(true);
-            io.pro_check_position_mode();
+            position_mode = io.pro_check_position_mode();
+            modes = cycle_->mode_snapshot();
+            check_mode();
             io.pro_check_alarm();
             const auto calibration = *pro_calibration_;
             auto previous = io.pro_turns();
@@ -2108,7 +2207,7 @@ namespace linkerbot::arm {
                 }
                 return false;
             };
-            auto [count, point_at] = plan(start_joints, cancelled);
+            auto [count, point_at, straight_joints] = plan(start_joints, cancelled);
             auto to_turns = [calibration](size_t i, double angle) {
                 return calibration.motor_zero_turns[i] + angle * calibration.motor_turns_per_joint_turn[i] / tau;
             };
@@ -2128,14 +2227,17 @@ namespace linkerbot::arm {
             // IK may outlast several polling cycles. Recheck observed state
             // before publishing without holding up a concurrent stop.
             (void)drain_pro_feedback_locked();
+            check_mode();
             if (!pro_brakes_released())
                 throw can::FaultedError("H75 Pro lost enable during planning");
             for (size_t i = 0; i < ids.size(); ++i)
                 if (state_.latest(i).h75_pro->has_alarm())
                     throw can::FaultedError("H75 Pro drive alarm on CAN ID " + std::to_string(ids[i]));
             const std::lock_guard publish(pro_publish_);
-            if (io.interrupted())
-                throw can::FaultedError("H75 Pro motion cancelled during planning");
+            if (io.epoch() != stop_epoch_->load())
+                throw MotionStopped("H75 Pro motion cancelled during planning");
+            if (Clock::now() >= deadline)
+                throw can::TimeoutError("H75 Pro planning deadline expired");
             if (!count) return;
             const auto now = Clock::now();
             if ((count - 1) * pro_period > std::chrono::duration<double>(deadline - now).count())
@@ -2143,23 +2245,45 @@ namespace linkerbot::arm {
             const auto seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
             const auto period = std::chrono::duration<double>(pro_watch_period).count();
             std::vector<transport::axis::Request> status;
-            for (const uint8_t op : {reg::read_enabled, reg::h75_alarm})
+            // One 100 ms sweep spread over 21 slots, not three simultaneous
+            // requests per axis. Some drives return mode only on request.
+            constexpr std::array registers{reg::read_enabled, reg::h75_alarm, reg::read_mode};
+            const auto slots = registers.size() * ids.size();
+            status.reserve(slots);
+            for (const uint8_t op : registers)
                 for (size_t i = 0; i < ids.size(); ++i)
-                    status.emplace_back(ids[i], period, seconds + i * period / 7,
+                    status.emplace_back(ids[i], period, seconds + status.size() * period / slots,
                                         protocol::command(ids[i], op), transport::axis::Poll::regular, false);
             cycle_->replace(pro_watch, status);
             watch_start = now;
             try {
                 (void)cycle_->drain();
-                cycle_->stream_source(pro_stream, count, [sample = std::move(point_at), ids, to_turns](size_t n) {
-                    auto point = sample(n);
+                const auto encode = [ids, to_turns](const auto &point) {
                     ArmCycle::Targets target;
                     target.reserve(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i)
                         target.emplace_back(ids[i], protocol::write(ids[i], reg::write_position,
                                                                     protocol::iq24(to_turns(i, point[i]))));
+                    return target;
+                };
+                // Do not turn a late wake into a multi-period stall. Only
+                // MoveJ has one common monotone progress parameter; a MoveL
+                // point belongs to the preflighted IK solution and is exact.
+                // A stop increments its epoch before waiting for the cycle
+                // lock. Keep the shared epoch alive through the writer claim.
+                transport::axis::StreamPolicy policy{modes, transport::axis::period(pro_period) / 2, {}, guard()};
+                if (straight_joints)
+                    policy.reencode = [encode, to_turns](const auto &from, const auto &to) {
+                        for (size_t i = 0; i < to.size(); ++i)
+                            if (std::abs(to_turns(i, to[i]) - to_turns(i, from[i])) > 1.)
+                                throw can::ValidationError("H75 Pro retiming exceeds one motor turn");
+                        return encode(to);
+                    };
+                cycle_->stream_source(pro_stream, count, [sample = std::move(point_at), encode](size_t n) {
+                    auto point = sample(n);
+                    auto target = encode(point);
                     return transport::axis::Waypoint{std::move(target), std::move(point)};
-                }, pro_period, {start_joints, profiles[0], profiles[1], profiles[2]});
+                }, pro_period, {start_joints, profiles[0], profiles[1], profiles[2]}, std::move(policy));
             } catch (...) {
                 cycle_->replace(pro_watch, {});
                 throw;
@@ -2168,41 +2292,54 @@ namespace linkerbot::arm {
         }
 
         std::exception_ptr failure;
+        const auto check_stop = [&] {
+            if (stop_epoch_->load() != epoch) throw MotionStopped("H75 Pro motion stopped");
+        };
         try {
             const auto changed = session_->device_notification();
             bool done = false;
             auto next_watch = watch_start + pro_watch_timeout;
             std::vector<transport::SendReceipt> pending;
             for (;;) {
-                if (stop_epoch_->load() != epoch) throw can::FaultedError("H75 Pro motion stopped");
-                if (Clock::now() >= deadline) throw can::TimeoutError("H75 Pro motion timed out");
                 const auto seen = changed->revision();
+                {
+                    const std::unique_lock admission(admission_, std::try_to_lock);
+                    if (admission) (void)drain_pro_feedback();
+                }
+                check_mode();
                 for (auto &[key, point, axis, receipt, result] : cycle_->drain()) {
                     if (key != pro_stream) continue;
                     if (receipt) {
                         record_pro_target(*receipt);
                         pending.push_back(std::move(*receipt));
                     } else if (result == "done") done = true;
-                    else throw can::FaultedError(result);
+                    else if (result != "cancel" || stop_epoch_->load() == epoch)
+                        throw can::FaultedError(result);
                 }
                 pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const auto &ticket) {
                     if (!ticket.completed()) return false;
+                    if (stop_epoch_->load() != epoch) {
+                        const auto result = ticket.result();
+                        if (result.outcome == transport::SendOutcome::cancelled && !result.claimed_order)
+                            return true;
+                    }
                     wait_for_send(ticket, deadline);
                     return true;
                 }), pending.end());
-                {
-                    const std::unique_lock admission(admission_, std::try_to_lock);
-                    if (admission) (void)drain_pro_feedback();
-                }
+                // Preserve concurrent device failures. Only an explicit
+                // cancellation in a superseded generation is a normal stop.
+                check_stop();
+                if (Clock::now() >= deadline) throw can::TimeoutError("H75 Pro motion timed out");
                 if (Clock::now() >= next_watch) {
                     // Do not age the replies during IK. Once the stream starts,
-                    // both channels on every axis must keep reporting. A 0A
-                    // echo or a fresh position cannot substitute for either.
+                    // enable, mode and alarm on every axis must keep reporting.
+                    // A 0A echo or a fresh position cannot substitute for them.
                     const std::lock_guard lock(state_.mutex_);
                     const auto now = Clock::now();
                     next_watch = now + pro_watch_timeout;
                     for (const auto &axis : state_.joints_) {
-                        const auto oldest = std::min(axis.status_at_s.value_or(0.), axis.h75_pro->alarm_at_s);
+                        const auto oldest = std::min({axis.status_at_s.value_or(0.), axis.mode_at_s.value_or(0.),
+                                                      axis.h75_pro->alarm_at_s});
                         const auto expires = Deadline(std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(oldest))) + pro_watch_timeout;
                         if (now >= expires)
@@ -2210,7 +2347,10 @@ namespace linkerbot::arm {
                         next_watch = std::min(next_watch, expires);
                     }
                 }
-                if (done && pending.empty()) break;
+                if (done && pending.empty()) {
+                    check_mode(); // The primary inbox may still be owned by diagnostics.
+                    break;
+                }
                 (void)changed->wait_until(seen, std::min(deadline, next_watch));
             }
         } catch (...) {
@@ -2218,6 +2358,10 @@ namespace linkerbot::arm {
         }
         try {
             cycle_->replace(pro_watch, {});
+            if (!failure) {
+                check_mode();
+                check_stop();
+            }
         } catch (...) {
             if (!failure) failure = std::current_exception();
         }
@@ -2288,27 +2432,45 @@ namespace linkerbot::arm {
         if (us && *us <= 0) throw can::ValidationError("Target age must be positive");
         const std::lock_guard lock(admission_);
         cycle_->age(us);
-        pro_target_age_ = us ? std::make_optional(std::chrono::microseconds(*us)) : std::nullopt;
+        pro_target_age_us_ = us.value_or(0);
+    }
+
+    Deadline JointFeedback::pro_target_valid_until() const {
+        if (!h75_pro || !status_at_s || !mode_at_s || !h75_pro->alarm_bytes ||
+            enabled != true || (mode != 3 && mode != 6) || h75_pro->has_alarm()) return {};
+        const auto oldest = std::min({*status_at_s, *mode_at_s, h75_pro->alarm_at_s});
+        return Deadline(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(oldest))) +
+               pro_target_freshness;
     }
 
     transport::SendReceipt ArmDevice::set_h75_pro_targets(const std::map<size_t, double> &angles,
             const ArmState::Limits &limits, bool latest, Deadline deadline, std::optional<uint64_t> expected_epoch) {
+        const auto started = Clock::now();
         require_h75_pro();
         if (angles.empty() || (latest && angles.size() != limits.size()))
             throw can::ValidationError("Expected a nonempty target or seven joints for latest");
-        const auto epoch = ready_epoch();
-        const auto admission = admit(deadline);
+        std::optional<std::chrono::microseconds> age;
+        if (const auto us = pro_target_age_us_.load()) {
+            age = std::chrono::microseconds(us);
+            if (*age < std::chrono::duration_cast<std::chrono::microseconds>(Deadline::max() - started))
+                deadline = std::min(deadline, started + *age);
+        }
+        Transition io(*this, deadline);
+        const auto epoch = io.epoch();
         require_pro_motion();
-        if (expected_epoch && *expected_epoch != epoch)
-            throw can::FaultedError("H75 Pro target was cancelled before it started");
+        io.pro_admit(expected_epoch);
         // Preserve the observer epoch across the primary-inbox drain: a
         // subsequent healthy enable reply must never erase a drive alarm.
         auto interlock = cycle_->motion_guard(0xff);
         // Consume any position echoes even without a periodic reader.
-        (void)drain_pro_feedback();
+        (void)drain_pro_feedback_locked();
         if (pro_moving_ || !pro_brakes_released() || !pro_calibration_)
             throw can::FaultedError("H75 Pro targets require released brakes and an idle trajectory");
         const auto &cal = *pro_calibration_;
+        // A direct target has no trajectory watcher. Batch only the expired
+        // registers for the addressed axes; a fresh cache costs no extra frames.
+        unsigned enabled = 0, mode = 0, alarm = 0;
+        const auto cutoff = std::chrono::duration<double>((Clock::now() - pro_target_freshness).time_since_epoch()).count();
         ArmCycle::Targets frames;
         for (const auto &[joint, angle] : angles) {
             if (joint < 1 || joint > limits.size()) throw can::ValidationError("Expected J1 through J7");
@@ -2316,22 +2478,29 @@ namespace linkerbot::arm {
             if (!std::isfinite(angle) || !(limits[i].first <= angle && angle <= limits[i].second))
                 throw can::ValidationError("H75 Pro target outside joint limits");
             const auto axis = state_.latest(i);
-            if (axis.h75_pro->has_alarm())
-                throw can::FaultedError("H75 Pro drive alarm on CAN ID " + std::to_string(axis.motor_id));
-            if (axis.enabled != true || (axis.mode != 3 && axis.mode != 6))
-                throw can::FaultedError("H75 Pro targets require enabled PP or CSP axes");
+            if (!axis.status_at_s || *axis.status_at_s <= cutoff) enabled |= 1u << i;
+            if (!axis.mode_at_s || *axis.mode_at_s <= cutoff) mode |= 1u << i;
+            if (!axis.h75_pro->alarm_bytes || axis.h75_pro->alarm_at_s <= cutoff) alarm |= 1u << i;
             const auto turns = cal.motor_zero_turns[i] +
                 protocol::H75Scale::motor_turns(angle, cal.motor_turns_per_joint_turn[i]);
             frames.emplace_back(axis.motor_id, protocol::write(axis.motor_id, reg::write_position, protocol::iq24(turns)));
         }
+        if (enabled) (void)io.pro_read(reg::read_enabled, enabled);
+        if (mode) (void)io.pro_read(reg::read_mode, mode);
+        if (alarm) (void)io.pro_read(reg::h75_alarm, alarm);
+        if (!pro_brakes_released()) throw can::FaultedError("H75 Pro lost enable before target submission");
+        for (const auto &target : angles) {
+            const auto axis = state_.latest(target.first - 1);
+            if (axis.h75_pro->has_alarm())
+                throw can::FaultedError("H75 Pro drive alarm on CAN ID " + std::to_string(axis.motor_id));
+            const auto expires = axis.pro_target_valid_until();
+            if (expires == Deadline{}) throw can::FaultedError("H75 Pro targets require enabled PP or CSP axes");
+            deadline = std::min(deadline, expires);
+        }
         const std::lock_guard publish(pro_publish_);
         if (epoch != ready_epoch()) throw can::FaultedError("Target cancelled by stop");
-        if (pro_target_age_) {
-            const auto now = Clock::now();
-            if (*pro_target_age_ < std::chrono::duration_cast<std::chrono::microseconds>(Deadline::max() - now))
-                deadline = std::min(deadline, now + *pro_target_age_);
-        }
-        auto ticket = cycle_->send(frames, deadline, guard(std::move(interlock)), latest, pro_target_age_);
+        if (Clock::now() >= deadline) throw can::TimeoutError("H75 Pro target or drive status expired");
+        auto ticket = cycle_->send(frames, deadline, guard(std::move(interlock)), latest, age);
         record_pro_target(ticket);
         return ticket;
     }

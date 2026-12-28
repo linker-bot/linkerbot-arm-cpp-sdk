@@ -149,8 +149,13 @@ namespace linkerbot::arm {
                 return out;
             if (msg.data[0] == protocol::v1::read_enabled && (msg.dlc != 2 || msg.data[1] > 1))
                 out.fault.reset();
-            // An alarm edge immediately cancels unclaimed TX. ArmState keeps
-            // the alarm body independently of subsequent enable replies.
+            // Use the same pre-claim guard for an observed loss of position
+            // mode and an alarm. Neither a good mode nor an empty alarm can
+            // clear a missing enable; ArmState keeps all three independently.
+            if (msg.data[0] == protocol::v1::read_mode && msg.dlc == 2) {
+                out.mode = msg.data[1];
+                if (msg.data[1] != 3 && msg.data[1] != 6) out.fault = true;
+            }
             if (msg.data[0] == protocol::v1::h75_alarm && (msg.dlc == 3 || msg.dlc == 5) &&
                 std::any_of(msg.data.begin() + 1, msg.data.begin() + msg.dlc, [](auto v) { return v; }))
                 out.fault = true;
@@ -191,6 +196,14 @@ namespace linkerbot::arm {
 
       public:
         using Targets = transport::axis::Input;
+
+        void require_mode(int id, unsigned expected, const transport::axis::ModeSnapshot &modes) const {
+            const auto stamp = mode_stamp(id);
+            const auto mode = static_cast<uint8_t>(stamp);
+            if (stamp != (*modes)[id & 7] || mode != expected)
+                throw can::FaultedError("H75 Pro position mode changed on axis " + std::to_string(id) +
+                                        "; latest mode " + std::to_string(mode));
+        }
 
         static bool held_drive(int id) noexcept { return id % 10 >= 6; }
 

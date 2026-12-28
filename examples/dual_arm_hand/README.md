@@ -17,6 +17,15 @@ route; only the hand worker reads the hand route. A dispatch receipt is not
 device feedback. Motion polling alone does not renew the drive-mode register:
 the simulated controller refreshes it separately and checks drive transitions.
 
+The example gives the arm and hand separate `AdmissionDomain` instances,
+matching the Python SDK. The arm FIFO counts frames (2,000); the hand FIFO
+counts batches (256). Both use endpoint FIFO and rotate across eligible
+domains. Empty domains compare equal, so enabling rotation alone is
+insufficient. A claimed batch still runs as a unit. Arm pacing uses the
+A7 Lite profile on SocketCAN and 300 µs on the simulated backend.
+The summary prints the seven `max_rx_gap_us` values from `poll_stats()`
+in J1–J7 order. They measure feedback at the receiver, not command spacing.
+
 With no arguments both channels are **simulated**. The test checks enable,
 seven-axis batches, L6 command feedback, complete 5 × 12 × 6 tactile samples,
 disable and independent session shutdown. Simulation limits and targets

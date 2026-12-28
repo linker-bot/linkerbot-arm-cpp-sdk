@@ -3,6 +3,7 @@
 #include <linkerbot/arm/trajectory.hpp>
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/transport/runtime.hpp>
+#include <linkerbot/transport/stream_profile.hpp>
 
 #include <cmath>
 #include <future>
@@ -210,6 +211,50 @@ namespace {
         }
         session->close_until(deadline);
         check(runtime.active_devices(bus.key) == 0, "device retained after close");
+    }
+
+    void exercise_stream_stop_claim() {
+        using namespace transport;
+        TransportRuntime runtime;
+        ChannelSpec bus;
+        bus.key.backend = "fake";
+        bus.key.endpoint = "stream-stop-claim";
+        bus.configuration_fingerprint = "fake";
+        can::FakeTransport *peer{};
+        auto session = runtime.open_device(bus, {"arm", {}}, [&] {
+            auto fake = std::make_unique<can::FakeTransport>();
+            peer = fake.get();
+            return fake;
+        });
+        arm::ArmCycle cycle(session, "h75_pro", {61});
+        peer->arm_tx_gate();
+        const auto blocker = session->submit({{arm::protocol::command(61, 6)}});
+        std::optional<SendReceipt> pending;
+        try {
+            check(peer->wait_until_tx_entered(1s), "stream fixture did not block writer");
+            auto epoch = std::make_shared<std::atomic<uint64_t>>(1);
+            axis::StreamPolicy policy;
+            policy.stopped = [epoch] { return epoch->load() != 1; };
+            cycle.stream_source(1, 1, [](size_t) {
+                return axis::Waypoint{{{61, arm::protocol::write(61, 10, arm::protocol::iq24(.25))}}, {.25}};
+            }, .001, {}, std::move(policy));
+            const auto until = Clock::now() + 1s;
+            while (!pending && Clock::now() < until) {
+                for (auto &[_, point, id, ticket, result] : cycle.drain())
+                    if (ticket) pending = std::move(*ticket);
+                if (!pending) std::this_thread::sleep_for(1ms);
+            }
+            // The final stream event is already visible. Simulate the
+            // interval between publishing a stop and acquiring the cycle lock.
+            ++*epoch;
+        } catch (...) {
+            peer->release_tx_gate();
+            throw;
+        }
+        peer->release_tx_gate();
+        check(blocker.wait_until(Clock::now() + 1s).sent_frames == 1, "claimed send was interrupted");
+        check(pending && pending->wait_result_until(Clock::now() + 1s).outcome == SendOutcome::cancelled &&
+                  peer->sent().size() == 1, "queued stream target survived the stop epoch");
     }
 
     void exercise_queued_feedback() {
@@ -427,7 +472,8 @@ namespace {
         };
         std::array<Drive, 7> drives;
         std::atomic<bool> alarm{false};
-        std::atomic<bool> lose_enable_at_start{false}, stream_started{false};
+        std::atomic<bool> lose_enable_at_start{false}, stream_started{false}, change_mode{false};
+        std::atomic<bool> switch_during_hold{false};
         std::atomic<int> alarm_sweeps_to_disable{0};
         std::atomic<uint8_t> mute_during_motion{0};
         TransportRuntime runtime;
@@ -451,6 +497,12 @@ namespace {
                     const auto op = q.data[0];
                     if (i == 6 && op == mute_during_motion && stream_started)
                         return std::vector<can::Message>{};
+                    if (i == 6 && op == reg::read_mode && stream_started && change_mode.exchange(false))
+                        return std::vector{wire::command(q.id, op, 6), wire::command(q.id, op, 3)};
+                    if (i == 6 && op == reg::position && switch_during_hold.exchange(false))
+                        return std::vector{wire::command(q.id, reg::read_mode, 6),
+                                           wire::command(q.id, reg::read_mode, 3),
+                                           wire::write(q.id, op, axis.position)};
                     if (op == reg::position && i == 6 && lose_enable_at_start.exchange(false)) {
                         const auto first = pro.state().motor_id(0);
                         return std::vector{wire::command(first, reg::read_enabled, 0),
@@ -520,11 +572,53 @@ namespace {
             auto replies = pro.h75_pro_target_replies();
             check(replies.back() == (side == Side::kLeft ? std::optional<uint8_t>(0) : std::nullopt),
                   "Pro position replies are optional diagnostics");
+            peer->inject(wire::command(pro.state().motor_id(0), reg::write_position, 0xae));
+            const auto sent_before = peer->sent().size();
+            const auto reply_until = Clock::now() + 1s;
+            while (pro.h75_pro_target_replies().front() != 0xae && Clock::now() < reply_until)
+                std::this_thread::sleep_for(1ms);
+            check(pro.h75_pro_target_replies().front() == 0xae,
+                  "Pro diagnostics did not see the new injected reply");
+            check(peer->sent().size() == sent_before,
+                  "Pro diagnostics must observe queued replies without polling or new writes");
             try {
                 pro.disable_checked(Clock::now() + 120ms);
                 throw std::runtime_error("Pro disabled without its brake settling time");
             } catch (const can::TimeoutError &) {}
             check(writes().size() == frames.size(), "short disable issued a partial transition");
+            const auto epoch = pro.h75_pro_motion_epoch();
+            try {
+                pro.lock_h75_pro_brakes(Clock::now() + 50ms);
+                throw std::runtime_error("Pro accepted a lock without its settling time");
+            } catch (const can::TimeoutError &) {}
+            check(writes().size() == frames.size() && pro.h75_pro_motion_epoch() == epoch,
+                  "rejected lock changed state or sent frames");
+            pro.emergency_stop_h75_pro(deadline());
+            const auto stop = writes();
+            check(stop.size() == frames.size() + 7 && std::all_of(stop.end() - 7, stop.end(),
+                    [](const auto &m) { return m.data[0] == reg::write_position; }),
+                  "rejected lock prevented the next emergency hold");
+            (void)pro.read_feedback(deadline());
+            pro.resume_h75_pro(deadline());
+
+            // Both modes are valid in isolation. Returning to the original
+            // mode during the measurement must not re-authorize the hold.
+            switch_during_hold = true;
+            try {
+                pro.emergency_stop_h75_pro(deadline());
+                throw std::runtime_error("Pro held through a transient PP/CSP change");
+            } catch (const can::FaultedError &e) {
+                check(std::string(e.what()).find(std::to_string(pro.state().motor_id(6))) != std::string::npos,
+                      "Pro hold failure did not report J7");
+            }
+            const auto mode_fallback = writes();
+            check(mode_fallback.size() == stop.size() + 7 &&
+                      std::all_of(mode_fallback.end() - 7, mode_fallback.end(), [](const auto &m) {
+                          return m.data[0] == reg::brake && m.data[1] == 0;
+                      }), "Pro sent a stale hold instead of locking all seven brakes");
+            pro.release_h75_brakes(deadline());
+            (void)pro.read_feedback(deadline());
+            pro.resume_h75_pro(deadline());
 
             arm::H75ProCalibration calibration;
             calibration.motor_turns_per_joint_turn.fill(-100.);
@@ -536,7 +630,65 @@ namespace {
             goal[0] = .02;
             arm::ArmState::Limits limits;
             limits.fill({-1, 1});
+            pro.set_h75_pro_target_age(20000);
+            peer->arm_tx_gate();
+            auto reading = std::async(std::launch::async, [&] { return pro.read_feedback(deadline()); });
+            const auto blocked = peer->wait_until_tx_entered(1s);
+            bool expired = false;
+            try {
+                if (blocked) (void)pro.set_h75_pro_targets({{7, .01}}, limits, false, deadline());
+            } catch (const can::TimeoutError &) {
+                expired = true;
+            } catch (...) {
+                peer->release_tx_gate();
+                throw;
+            }
+            peer->release_tx_gate();
+            (void)reading.get();
+            check(blocked && expired && pro.h75_pro_target_health().accepted == 0,
+                  "Pro target age did not cover waiting for the reader");
+            pro.set_h75_pro_target_age(std::nullopt);
+            // A valid mode loss between admission and writer claim must
+            // invalidate the target even if a healthy 2B immediately follows.
+            (void)pro.h75_pro_enable_state(true, deadline());
+            const auto j7 = pro.state().motor_id(6);
+            const auto before_change = writes().size();
+            peer->arm_tx_gate();
+            try {
+                auto gate = session->submit({{wire::command(j7, reg::position)}});
+                check(peer->wait_until_tx_entered(1s), "mode test did not block writer");
+                auto queued = pro.set_h75_pro_targets({{7, .01}}, limits, false, deadline());
+                peer->inject(wire::command(j7, reg::read_mode, 1));
+                peer->inject(wire::command(j7, reg::read_enabled, 1));
+                const auto changed = pro.receive_until(deadline());
+                const auto healthy = pro.receive_until(deadline());
+                check(changed && changed->mode == 1 && healthy && healthy->enabled == true,
+                      "mode loss was not followed by a healthy enable reply");
+                peer->release_tx_gate();
+                gate.wait();
+                check(queued.wait_result_until(deadline()).outcome == transport::SendOutcome::cancelled,
+                      "mode change did not cancel queued Pro target");
+            } catch (...) {
+                peer->release_tx_gate();
+                throw;
+            }
+            try {
+                (void)pro.set_h75_pro_targets({{7, .01}}, limits, false, deadline());
+                throw std::runtime_error("direct target ignored non-position mode");
+            } catch (const can::FaultedError &) {}
+            check(writes().size() == before_change, "Pro sent an invalid position command");
             alarm = true;
+            std::this_thread::sleep_for(510ms);
+            const auto before_alarm = peer->sent().size();
+            try {
+                (void)pro.set_h75_pro_targets({{7, .01}}, limits, false, deadline());
+                throw std::runtime_error("direct target relied on stale drive status");
+            } catch (const can::FaultedError &) {}
+            const auto after_alarm = peer->sent();
+            check(after_alarm.size() == before_alarm + 3 &&
+                  std::all_of(after_alarm.end() - 3, after_alarm.end(), [&](const auto &m) {
+                      return m.id == pro.state().motor_id(6) && m.dlc == 1;
+                  }), "stale target must refresh only the selected axis");
             const auto status = pro.h75_pro_enable_state(true, deadline());
             check(status.first.back().enabled == true && status.first.back().h75_pro->has_alarm(),
                   "Pro refresh lost the independent drive alarm");
@@ -556,9 +708,48 @@ namespace {
             } catch (const can::FaultedError &) {}
             check(!stream_started && !pro.h75_pro_moving(), "Pro published a target after losing enable");
             pro.release_h75_brakes(deadline());
-            pro.move_h75_pro_j(goal, limits, deadline());
+            const auto start_frame = writes().size();
+            namespace planning = arm::planning;
+            const planning::Profiles first_rates{{{.1}, {.8}, {.8}}};
+            pro.move_h75_pro_j(goal, limits, deadline(), first_rates);
             check(std::abs(pro.read_h75_pro_positions(deadline(), true)[0] - goal[0]) < 1e-7,
                   "Pro MoveJ final angle with negative calibration");
+            // Wire positions may have been retimed. Check each against its
+            // planned segment, then use only the nominal plan for fixed-dt math.
+            auto check_j1 = [&](const auto &frames, size_t offset, double from, double to,
+                                const planning::Profiles &rates) {
+                const auto path = planning::JointTrajectory::synchronized(
+                    {from}, {to}, {{{rates[0][0]}, {rates[1][0]}, {.98 * rates[2][0]}}}, .025);
+                std::vector<planning::Joints> points;
+                double last = from;
+                for (size_t i = offset; i < frames.size(); ++i) {
+                    const auto &f = frames[i];
+                    if (f.data[0] != reg::write_position || f.id != pro.state().motor_id(0)) continue;
+                    const auto turns = wire::read_iq24({f.data[1], f.data[2], f.data[3], f.data[4]});
+                    const auto actual = wire::H75Scale::radians(turns - calibration.motor_zero_turns[0], -100.);
+                    const auto index = points.size();
+                    check(index < path.size(), "MoveJ sent an extra J1 target");
+                    points.push_back(path.point(index));
+                    const auto current = points.back()[0];
+                    const auto next = index + 1 < path.size() ? path.point(index + 1)[0] : to;
+                    check(actual >= std::min(current, next) - 1e-7 &&
+                              actual <= std::max(current, next) + 1e-7 && (actual - last) * (to - from) >= 0.,
+                          "MoveJ left its planned segment");
+                    last = actual;
+                }
+                check(points.size() == path.size() && std::abs(last - to) < 1e-7, "MoveJ missed a J1 target");
+                return points;
+            };
+            // Replay a single 500 us late tick at each step, without relying
+            // on CI's wall clock. Saturated braking used to require 87.5 ms.
+            double previous = 0., velocity = 0.;
+            for (const auto &target : check_j1(writes(), start_frame, 0., .02, first_rates)) {
+                const auto interval = transport::axis::StreamProfile::interval(
+                    {previous}, target, {velocity}, {.1}, {.8}, {.8}, .0255);
+                check(interval == .0255, "Pro MoveJ entered a braking gap on a late tick");
+                velocity = (target[0] - previous) / .025;
+                previous = target[0];
+            }
             const auto old_epoch = pro.h75_pro_motion_epoch();
             pro.emergency_stop_h75_pro(deadline());
             check(pro.h75_pro_software_stopped(), "Software stop was not latched");
@@ -582,8 +773,9 @@ namespace {
                 pro.move_h75_pro_j(goal, limits, deadline(), {}, queued);
                 throw std::runtime_error("queued MoveJ restarted after a stop");
             } catch (const can::FaultedError &) {}
-            namespace planning = arm::planning;
             for (const auto &speed : {planning::Joints{0.}, planning::Joints{1., 1.}, planning::Joints{1e-9},
+                                      planning::Joints{.1, .1, 1.84, .1, .1, .1, .1},
+                                      planning::Joints{.1, .1, .1, 1.84, .1, .1, .1},
                                       planning::Joints{.1, .1, .1, .1, .1, .1, 2.1}}) {
                 try {
                     pro.move_h75_pro_j(goal, limits, deadline(), {speed, {}, {}});
@@ -595,17 +787,28 @@ namespace {
             profiles[0][0] = .03;
             pro.move_h75_pro_j(goal, limits, deadline(), profiles, pro.h75_pro_motion_epoch());
             const auto moved = writes();
-            std::vector<planning::Joints> sent;
-            for (size_t i = before; i < moved.size(); ++i) {
-                const auto &f = moved[i];
-                if (f.data[0] != reg::write_position || f.id != pro.state().motor_id(0)) continue;
-                const auto turns = wire::read_iq24({f.data[1], f.data[2], f.data[3], f.data[4]});
-                sent.push_back({wire::H75Scale::radians(turns - calibration.motor_zero_turns[0], -100.)});
-            }
-            check(!sent.empty() && std::abs(sent.back()[0] - .01) < 1e-7, "profiled MoveJ missed its goal");
-            const auto peak = planning::peaks({.02}, sent, .025);
+            const auto nominal = check_j1(moved, before, .02, .01, profiles);
+            const auto peak = planning::peaks({.02}, nominal, .025);
             check(peak[0][0] <= .03001 && peak[1][0] <= .3201 && peak[2][0] <= .1901,
                   "MoveJ did not apply joint speed and independent ramp limits");
+            // A 1 ms delay at point 15 causes a legal adjustment. Differencing
+            // the resulting wire positions at 25 ms would report 0.19171.
+            const auto &start = nominal.at(12);
+            transport::axis::StreamProfile replay({start}, {start, {.03}, {.32}, {.19}});
+            auto now = Clock::now() + 1ms;
+            replay.admit(0, now);
+            replay.extend(1, {nominal.at(13)});
+            replay.admit(0, now += 25ms);
+            replay.extend(1, {nominal.at(14)});
+            now += 26ms;
+            check(replay.earliest(0, now) > now + 12500us, "late tick did not miss the braking window");
+            check(replay.retime_linear(now, nominal.at(15), [&](const auto &prev, const auto &target) {
+                const double v0 = (prev[0] - start[0]) / .025;
+                const double v1 = (target[0] - prev[0]) / .026;
+                check(target[0] < nominal[14][0] && target[0] > nominal[15][0] &&
+                          std::abs(v1) <= .03001 && std::abs(v1 - v0) / .026 <= .1901,
+                      "late MoveJ target exceeded the braking limit");
+            }), "could not retime a feasible MoveJ target");
 #ifdef LINKERBOT_ARM_HAS_KINEMATICS
             // Seven coaxial axes allow a pure rotation with a known total angle.
             const planning::Kinematics wrist(
@@ -657,6 +860,21 @@ namespace {
             check(locked.data[0] == reg::brake && locked.data[1] == 0,
                   "missing status did not trigger a brake lock");
             pro.release_h75_brakes(deadline());
+            // Only a mode query can observe this transient PP/CSP switch.
+            // The last reply is identical to the original mode.
+            stream_started = false;
+            change_mode = true;
+            try {
+                pro.move_h75_pro_j(longer, limits, Clock::now() + 5s, planning::Profiles{{{.04}, {}, {}}});
+                throw std::runtime_error("Pro ignored a transient J7 mode change");
+            } catch (const can::FaultedError &e) {
+                check(!change_mode && std::string(e.what()).find(std::to_string(j7)) != std::string::npos,
+                      "mode monitor did not identify J7");
+            }
+            const auto mode_lock = writes().back();
+            check(mode_lock.data[0] == reg::brake && mode_lock.data[1] == 0,
+                  "mode change did not request a brake lock");
+            pro.release_h75_brakes(deadline());
             const auto running = pro.h75_pro_motion_epoch();
             stream_started = false;
             auto worker = std::async(std::launch::async, [&] {
@@ -665,7 +883,7 @@ namespace {
                 try {
                     pro.move_h75_pro_j(next, limits, Clock::now() + 5s,
                                        planning::Profiles{{{.02}, {}, {}}}, running);
-                } catch (const can::FaultedError &) { return true; }
+                } catch (const arm::MotionStopped &) { return true; }
                 return false;
             });
             const auto until = deadline();
@@ -696,6 +914,58 @@ namespace {
                       "Pro sent a release command despite a lost enable");
             check(rollback.back().data[0] == reg::write_enabled && rollback.back().data[1] == 0,
                   "Pro did not roll back interrupted enable");
+
+            // Unlike a budget rejected before admission, a timed-out physical
+            // write can reach the bus later. A stop must actively retry the lock.
+            pro.enable_checked(deadline());
+            peer->arm_tx_gate();
+            try {
+                pro.lock_h75_pro_brakes(Clock::now() + 250ms);
+                throw std::runtime_error("Pro reported a blocked lock as complete");
+            } catch (const can::TimeoutError &) {
+                peer->release_tx_gate();
+            } catch (...) {
+                peer->release_tx_gate();
+                throw;
+            }
+            (void)pro.read_feedback(deadline()); // Fence the original writer.
+            const auto after_timeout = writes().size();
+            pro.stop_h75_pro_motion(deadline());
+            const auto recovered = writes();
+            check(recovered.size() == after_timeout + 7 &&
+                      std::all_of(recovered.end() - 7, recovered.end(), [](const auto &m) {
+                          return m.data[0] == reg::brake && m.data[1] == 0;
+                      }), "stop failed to relock after an unknown brake result");
+            pro.disable_checked(deadline());
+            check(!pro.h75_pro_enable_state(true, deadline()).first.front().enabled.value(),
+                  "Pro did not recover from an unknown brake result");
+            pro.enable_checked(deadline());
+            const auto before_fault = writes().size();
+            alarm = true;
+            try {
+                pro.emergency_stop_h75_pro(deadline());
+                throw std::runtime_error("Pro reported a confirmed hold with a J7 alarm");
+            } catch (const can::FaultedError &e) {
+                check(std::string(e.what()).find(std::to_string(j7)) != std::string::npos,
+                      "stop did not identify the alarmed axis");
+            }
+            alarm = false;
+            const auto fallback = writes();
+            check(pro.h75_pro_software_stopped() && fallback.size() == before_fault + 7 &&
+                      std::all_of(fallback.end() - 7, fallback.end(), [](const auto &m) {
+                          return m.data[0] == reg::brake && m.data[1] == 0;
+                      }), "alarm allowed a hold instead of the stop rollback");
+            pro.disable_checked(deadline());
+            pro.release_h75_brakes(deadline());
+            const auto released = writes().size();
+            pro.stop_h75_pro_motion(deadline());
+            check(writes().size() == released, "ordinary stop ended manual release");
+            pro.emergency_stop_h75_pro(deadline());
+            const auto latched = writes();
+            check(pro.h75_pro_software_stopped() && latched.size() == released + 7 &&
+                      std::all_of(latched.end() - 7, latched.end(), [](const auto &m) {
+                          return m.data[0] == reg::brake && m.data[1] == 0;
+                      }), "emergency stop left disabled axes manually released");
         }
         session->close_until(Clock::now() + 1s);
     }
@@ -740,7 +1010,41 @@ int main() {
                   std::get<3>(extra[1]).data[7] == 0xfa && !std::get<5>(extra[1]),
               "P7 wrist must poll only the extra FA rate");
     }
+    // Reproduce the high-speed braking gap with deterministic timestamps.
+    // Retiming must keep paired joints synchronized and never skip a point.
+    {
+        using namespace arm::planning;
+        const Joints start{0., 0., .2}, goal{.314, -.157, .2};
+        const Profiles rates{Joints(3, .45), Joints(3, .8), Joints(3, .8)};
+        auto plan = rates;
+        for (auto &b : plan[2]) b *= .98;
+        const auto path = JointTrajectory::synchronized(start, goal, plan, .025);
+        transport::axis::StreamProfile profile({start}, {start, rates[0], rates[1], rates[2]});
+        auto now = transport::Clock::now() + 1ms;
+        profile.admit(0, now);
+        bool adjusted = false;
+        for (size_t i = 0; i < path.size(); ++i) {
+            profile.extend(1, {path.point(i)});
+            now += i == 28 ? 26ms : 25ms;
+            if (profile.earliest(0, now) > now + 12ms) {
+                check(i + 1 < path.size(), "cannot adjust the final goal");
+                const auto next = path.point(i + 1);
+                const auto encoded = [&](const auto &, const auto &to) {
+                    check(to[0] < next[0] && to[0] > path.point(i)[0] &&
+                              std::abs(to[0] + 2 * to[1]) < 1e-12 && to[2] == .2,
+                          "retimed point left its synchronized segment");
+                    adjusted = true;
+                };
+                check(!profile.retime_linear(now, path.point(i), encoded), "crossed the next point");
+                check(profile.retime_linear(now, next, encoded), "missed feasible braking window");
+            }
+            check(profile.earliest(0, now) == now, "retiming violated a motion limit");
+            profile.admit(0, now);
+        }
+        check(adjusted, "late high-speed tick did not exercise retiming");
+    }
     motion();
+    exercise_stream_stop_claim();
     exercise_queued_feedback();
     exercise_status_reply_deadline();
     for (auto model : {ArmModel::A7, ArmModel::A7Lite, ArmModel::P7, ArmModel::H75})

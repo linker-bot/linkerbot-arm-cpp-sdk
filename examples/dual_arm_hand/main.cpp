@@ -76,6 +76,9 @@ static std::string run(bool hardware, const std::string &channel, arm::Side side
     spec.key = {hardware ? "socketcan" : "fake", channel, 0, 0, false, 1000000, 0};
     spec.configuration_fingerprint = "classic-1M";
     spec.scheduling.domain_round_robin = spec.scheduling.endpoint_fifo = true;
+    spec.scheduling.aging_quantum = 50ms;
+    spec.scheduling.tx_capacity = 5000;
+    spec.scheduling.max_batch_frames = 32;
     auto opens = std::make_shared<std::atomic<int>>(0);
     auto factory = [=]() -> std::unique_ptr<can::CANTransport> {
         ++*opens;
@@ -83,8 +86,21 @@ static std::string run(bool hardware, const std::string &channel, arm::Side side
             return simulate(first);
         return std::make_unique<can::SocketCANTransport>(channel, false);
     };
-    auto a = runtime.open_device(spec, {"arm", {}, tr::ChannelResetPolicy::kRequireDetach}, factory);
+    // Match the SDK profiles. Two empty domains are the same scheduling
+    // domain, so setting domain_round_robin alone would not rotate turns.
+    tr::DeviceOptions arm_options;
+    arm_options.admission_domain = std::make_shared<tr::AdmissionDomain>(
+        tr::AdmissionLimits{2000, 64, tr::CapacityUnit::kFrames});
+    arm_options.max_consecutive_send_errors = 10;
+    const auto period = arm::layout(arm::ArmModel::A7Lite).socketcan_period_s;
+    arm_options.send_period = hardware
+        ? std::chrono::ceil<std::chrono::microseconds>(std::chrono::duration<double>(period))
+        : 300us;
+    auto a = runtime.open_device(spec, {"arm", arm_options, tr::ChannelResetPolicy::kRequireDetach}, factory);
     tr::DeviceOptions hand_options;
+    hand_options.admission_domain = std::make_shared<tr::AdmissionDomain>(
+        tr::AdmissionLimits{256, 64, tr::CapacityUnit::kBatches});
+    hand_options.share_admission_domain = true;
     hand_options.standard_tx_ids = {hand_id};
     auto h = runtime.open_device(spec, {"left-l6", hand_options}, factory);
     require(*opens == 1 && runtime.active_devices(spec.key) == 2 &&
@@ -93,6 +109,7 @@ static std::string run(bool hardware, const std::string &channel, arm::Side side
 
     unsigned commands = 0, dispatched = 0, feedback = 0, angles = 0, matrices = 0;
     std::array<unsigned, 7> counts{};
+    std::array<uint64_t, 7> max_gap_us{};
     {
         arm::ArmDevice robot(a, arm::ArmModel::A7Lite, side);
         bool simulated_enabled = false;
@@ -214,6 +231,9 @@ static std::string run(bool hardware, const std::string &channel, arm::Side side
                 consume();
             }
             robot.stop_polling();
+            const auto stats = robot.poll_stats();
+            for (size_t i = 0; i < max_gap_us.size(); ++i)
+                max_gap_us[i] = stats.at(first + i).at("max_rx_gap_us");
             if (!hardware) {
                 while (read_arm(tr::Clock::now() + 2ms))
                     require(tr::Clock::now() < drain_by, "simulated poll did not stop");
@@ -242,6 +262,8 @@ static std::string run(bool hardware, const std::string &channel, arm::Side side
         require(count > 2, "no periodic arm feedback");
         summary << count << " ";
     }
+    summary << "max_rx_gap_us=";
+    for (auto gap : max_gap_us) summary << gap << " ";
     return summary.str();
 }
 
