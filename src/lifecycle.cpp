@@ -430,6 +430,11 @@ namespace linkerbot::arm {
             if (const auto code = mode_value(type, mode)) return *code;
             throw can::ValidationError("Unsupported arm control mode");
         }
+
+        // Both Pro URDFs specify these limits, independent of the gear sign.
+        constexpr double pro_velocity_limit(size_t axis) {
+            return axis == 2 || axis == 3 ? 1.83 : 3.14;
+        }
     } // namespace
 
     // Checked procedures have exclusive use of the existing arm route. No
@@ -790,6 +795,16 @@ namespace linkerbot::arm {
                     throw can::FaultedError("H75 Pro drive alarm on CAN ID " + std::to_string(axis.motor_id));
         }
 
+        void pro_reset_error() {
+            std::vector<can::Message> frames;
+            for (size_t i = 0; i < 7; ++i)
+                lifecycle::maintain(arm_.state_.drive(i), arm_.state_.motor_id(i), protocol::Maintenance::ResetFault,
+                                    [&](const auto &frame) { frames.push_back(frame); },
+                                    [&](double delay) { wait(delay); });
+            send_batch(std::move(frames));
+            pro_check_alarm();
+        }
+
         unsigned pro_enabled() {
             unsigned mask = 0;
             const auto axes = pro_read(reg::read_enabled);
@@ -824,11 +839,11 @@ namespace linkerbot::arm {
             throw can::FaultedError("H75 Pro mode readback failed");
         }
 
-        unsigned pro_check_position_mode(bool csp = false) {
+        unsigned pro_check_position_mode(uint8_t expected = 0) {
             const auto axes = pro_read(reg::read_mode);
             const auto mode = axes[0].mode;
             for (const auto &axis : axes) {
-                if (axis.mode != 3 && (csp || axis.mode != 6))
+                if ((axis.mode != 3 && axis.mode != 6) || (expected && axis.mode != expected))
                     throw can::FaultedError("H75 Pro position mode not confirmed on CAN ID " +
                                             std::to_string(axis.motor_id));
                 if (axis.mode != mode)
@@ -1312,7 +1327,7 @@ namespace linkerbot::arm {
         } close{*probe.inbox_};
         return receive_observed(*probe.inbox_, probe.claim_, deadline,
             [p7](const auto &frame) {
-                return p7 ? protocol::p7_feedback(frame).has_value() : A7LiteState::decode(frame, 0).has_value();
+                return p7 ? protocol::p7_feedback(frame).has_value() : protocol::lite::is_feedback(frame);
             },
             enable_io_guard(probe.revision_));
     }
@@ -1474,10 +1489,8 @@ namespace linkerbot::arm {
                 const auto id = state_.motor_id(i);
                 const auto frame = exchange_observed(state_.status_request(i),
                     {uint32_t(id) << 8 | protocol::lite::master_id, 0xffffu, true},
-                    std::min(deadline, Clock::now() + 1100ms), 100ms, [](const auto &f) {
-                        return A7LiteState::decode(f, 0).has_value();
-                    }).message;
-                const auto q = A7LiteState::decode(frame, 0).value();
+                    std::min(deadline, Clock::now() + 1100ms), 100ms, protocol::lite::is_feedback).message;
+                const auto q = A7LiteState::decode_axis(frame, 0, i).value();
                 if (q.drive_state != 0 && q.drive_state != 2)
                     throw lifecycle::StateError("Motor " + std::to_string(id) + " drive state " +
                         std::to_string(q.drive_state) + " is not stopped or enabled");
@@ -1759,7 +1772,12 @@ namespace linkerbot::arm {
     }
 
     void ArmDevice::enable_pro(Deadline deadline, std::optional<uint64_t> expected_epoch) {
+        enable_pro_mode(ControlMode::CSP, deadline, expected_epoch);
+    }
+
+    void ArmDevice::enable_pro_mode(ControlMode mode, Deadline deadline, std::optional<uint64_t> expected_epoch) {
         require_h75_pro();
+        const auto code = mode_byte(Drive::H75, mode);
         Transition io(*this, deadline);
         io.pro_admit(expected_epoch);
         if (io.pro_enabled()) throw can::FaultedError("Disable H75 Pro before enabling");
@@ -1768,19 +1786,19 @@ namespace linkerbot::arm {
         pro_needs_stop_ = true;
         try {
             send_pro_brake(io, false);
-            io.pro_set_mode(3);
+            io.pro_set_mode(code);
             io.pro_confirm_enabled(false);
             io.pro_check_alarm();
             io.pro_hold();
             io.pro_command(reg::write_enabled, 1);
             io.pro_confirm_enabled(true);
-            io.pro_check_position_mode(true);
+            io.pro_check_position_mode(code);
             io.pro_check_alarm();
             const auto modes = cycle_->mode_snapshot();
             auto guard = cycle_->motion_guard(0xff, modes);
-            io.pro_hold(guard, 3, modes);
+            io.pro_hold(guard, code, modes);
             io.pro_confirm_enabled(true);
-            io.pro_check_position_mode(true);
+            io.pro_check_position_mode(code);
             io.pro_check_alarm();
             send_pro_brake(io, true, std::move(guard));
         } catch (...) {
@@ -1793,6 +1811,107 @@ namespace linkerbot::arm {
                                                         std::string(e.what())));
             }
             std::rethrow_exception(failure);
+        }
+    }
+
+    void ArmDevice::write_pro_profile(H75Profile profile, const ArmState::Angles &values, Deadline deadline,
+                                      std::optional<uint64_t> expected_epoch) {
+        require_h75_pro();
+        Transition io(*this, deadline);
+        io.pro_admit(expected_epoch);
+        if (pro_moving_) throw can::FaultedError("Cannot change H75 Pro settings during a trajectory");
+        const bool velocity = profile == H75Profile::Velocity;
+        if (!velocity && profile != H75Profile::Acceleration && profile != H75Profile::Deceleration)
+            throw can::ValidationError("Unknown H75 Pro profile");
+
+        // Validate and encode the entire group before the first drive write.
+        // As on H75, the acceleration setter also sets braking on each axis.
+        using Scale = protocol::H75Scale;
+        std::vector<can::Message> frames;
+        frames.reserve(profile == H75Profile::Acceleration ? 14 : 7);
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (velocity && values[i] > pro_velocity_limit(i))
+                throw can::ValidationError("H75 Pro velocity exceeds URDF limit on J" + std::to_string(i + 1));
+            const Scale scale(std::abs(pro_calibration_->motor_turns_per_joint_turn[i]),
+                              Scale::defaults[1], Scale::defaults[2], Scale::defaults[3]);
+            const auto word = scale.profile(values[i], velocity).first;
+            const auto id = state_.motor_id(i);
+            if (profile == H75Profile::Acceleration)
+                frames.push_back(protocol::write(id, reg::write_acceleration, word));
+            frames.push_back(protocol::write(id, velocity ? reg::write_velocity : reg::write_deceleration, word));
+        }
+        wait_pro_targets(deadline);
+        const auto pp = mode_byte(Drive::H75, ControlMode::PP);
+        io.pro_check_position_mode(pp);
+        const auto modes = cycle_->mode_snapshot();
+        for (size_t i = 0; i < values.size(); ++i)
+            cycle_->require_mode(state_.motor_id(i), pp, modes);
+        io.send_batch(std::move(frames), cycle_->motion_guard(0xff, modes));
+    }
+
+    void ArmDevice::reset_pro_error(Deadline deadline, std::optional<uint64_t> expected_epoch) {
+        require_h75_pro();
+        Transition io(*this, deadline);
+        io.pro_admit(expected_epoch);
+        if (pro_moving_) throw can::FaultedError("Cannot reset H75 Pro during a trajectory");
+        wait_pro_targets(deadline);
+        io.pro_reset_error();
+    }
+
+    void ArmDevice::calibrate_pro_zero(Deadline deadline, std::optional<uint64_t> expected_epoch) {
+        require_h75_pro();
+        Transition io(*this, deadline);
+        io.pro_admit(expected_epoch);
+        if (pro_moving_ || pro_brakes_ != ProBrake::Locked || io.pro_enabled())
+            throw can::FaultedError("Disable H75 Pro and lock all seven brakes before zero calibration");
+        wait_pro_targets(deadline);
+        // Two stability checks, seven SAVE delays, and the post-write wait.
+        if (deadline <= Clock::now() + 507ms)
+            throw can::TimeoutError("Insufficient time for H75 Pro zero calibration");
+        io.pro_reset_error();
+        const auto stable_turns = [&] {
+            const auto before = io.pro_turns();
+            io.wait(.1);
+            const auto after = io.pro_turns();
+            for (size_t i = 0; i < after.size(); ++i)
+                if (std::abs(after[i] - before[i]) > .001)
+                    throw can::FaultedError("H75 Pro position changed on J" + std::to_string(i + 1));
+            io.pro_check_alarm();
+            if (io.pro_enabled())
+                throw can::FaultedError("H75 Pro zero calibration requires all drives disabled");
+            return after;
+        };
+        (void)stable_turns();
+        if (deadline <= Clock::now() + 407ms)
+            throw can::TimeoutError("Insufficient time to verify H75 Pro drive zero");
+        try {
+            // Match the deployed H75 procedure: one-byte HOME then SAVE.
+            // Do not retry either write, even if the receipt is missing.
+            for (size_t i = 0; i < 7; ++i)
+                lifecycle::maintain(state_.drive(i), state_.motor_id(i), protocol::Maintenance::CalibrateZero,
+                                    [&](const auto &frame) { io.send(frame); },
+                                    [&](double delay) { io.wait(delay); });
+            io.wait(.3);
+            const auto turns = stable_turns();
+            constexpr double tolerance = .02;
+            for (size_t i = 0; i < turns.size(); ++i)
+                if (std::abs(turns[i]) > tolerance)
+                    throw can::FaultedError("nonzero position on J" + std::to_string(i + 1));
+
+            // Never reproject a pre-write motion sample using the new zero.
+            // 0x94 omits the lowest IQ24 byte; allow one IQ16 count of truncation.
+            const auto motion = io.pro_read(reg::h75_motion);
+            for (size_t i = 0; i < motion.size(); ++i)
+                if (std::abs(*motion[i].h75_pro->motor_turns) > tolerance + 1. / 65536.)
+                    throw can::FaultedError("nonzero 0x94 position on J" + std::to_string(i + 1));
+            const std::lock_guard publish(pro_publish_);
+            if (io.interrupted()) throw can::FaultedError("calibration interrupted");
+            auto calibration = *pro_calibration_;
+            calibration.motor_zero_turns.fill(0.);
+            apply_pro_calibration(calibration);
+        } catch (const std::exception &error) {
+            std::throw_with_nested(can::FaultedError(
+                "H75 Pro drive zero unconfirmed; do not retry: " + std::string(error.what())));
         }
     }
 
@@ -2066,9 +2185,7 @@ namespace linkerbot::arm {
                 for (size_t j = 0; j < maxima.size(); ++j) {
                     maxima[j] = Scale::profile_value(1., std::abs(calibration.motor_turns_per_joint_turn[j]),
                                                    Scale::defaults[1], compensation);
-                    // Both Pro URDFs specify the same joint velocity limits.
-                    // A signed gear override may tighten, never relax them.
-                    if (i == 0) maxima[j] = std::min(maxima[j], j == 2 || j == 3 ? 1.83 : 3.14);
+                    if (i == 0) maxima[j] = std::min(maxima[j], pro_velocity_limit(j));
                 }
                 auto &row = profiles[i];
                 if (row.empty()) {

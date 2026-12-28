@@ -578,7 +578,6 @@ namespace linkerbot::arm {
             auto &calibration = pro_calibration_.emplace();
             calibration.motor_turns_per_joint_turn.fill(100.);
             calibration.motor_zero_turns.fill(0.);
-            calibration.motor_zero_turns[1] = side == Side::kLeft ? -29.630126953125 : 29.575881958007812;
         }
         generation_ = session_->generation();
         const auto rules = state_.routes();

@@ -406,12 +406,13 @@ namespace {
             const auto initial = pro.read_feedback(deadline);
             const auto &axis = initial.joints.back();
             constexpr double pi = 3.141592653589793;
-            const auto j2_zero = side == Side::kLeft ? -29.630126953125 : 29.575881958007812;
+            check(pro.h75_pro_calibration().motor_zero_turns == arm::ArmState::Angles{},
+                  "Both Pro arms must use the drive zero without implicit motor offsets");
             check(axis.motor_id == last && axis.angle && axis.velocity &&
                       std::abs(*axis.angle + 2 * pi / 100.) < 1e-10 &&
                       std::abs(*axis.velocity + pi) < 1e-10 &&
                       initial.joints[1].angle &&
-                      std::abs(*initial.joints[1].angle - (-1. - j2_zero) * 2 * pi / 100.) < 1e-10 &&
+                      std::abs(*initial.joints[1].angle + 2 * pi / 100.) < 1e-10 &&
                       axis.h75_pro->motor_turns == -1. && axis.h75_pro->velocity_fraction == -.5 &&
                       axis.current == 22.5,
                   "Pro read must return calibrated angles and speed while preserving motor units");
@@ -461,6 +462,100 @@ namespace {
         session->close_until(deadline);
     }
 
+    enum class ZeroCase { Success, Moving, Enabled, WrongPosition, StaleMotion, Stop };
+
+    void exercise_pro_zero(Side side, ZeroCase scenario) {
+        using namespace transport;
+        namespace wire = arm::protocol;
+        namespace reg = wire::v1;
+        const auto deadline = [] { return Clock::now() + 2s; };
+        TransportRuntime runtime;
+        ChannelSpec bus;
+        bus.key.backend = "fake";
+        bus.key.endpoint = "h75-pro-zero";
+        bus.configuration_fingerprint = "fake";
+        can::FakeTransport *peer = nullptr;
+        auto session = runtime.open_device(bus, {"pro", {}}, [&] {
+            auto fake = std::make_unique<can::FakeTransport>();
+            peer = fake.get();
+            return fake;
+        });
+        {
+            arm::ArmDevice pro(session, ArmModel::H75Pro, side);
+            std::promise<void> saved;
+            auto saved_signal = saved.get_future();
+            for (size_t i = 0; i < 7; ++i)
+                peer->on_request(pro.state().motor_id(i),
+                    [&, i, zero = false, reads = 0](const auto &q) mutable {
+                        const auto op = q.data[0];
+                        if (op == reg::read_enabled)
+                            return std::vector{wire::command(q.id, op, i == 6 && scenario == ZeroCase::Enabled)};
+                        if (op == reg::h75_alarm) {
+                            auto reply = wire::command(q.id, op);
+                            reply.dlc = 3;
+                            return std::vector{reply};
+                        }
+                        if (op == reg::calibrate_zero) zero = true;
+                        if (op == reg::save && i == 6) saved.set_value();
+                        if (op == reg::position) {
+                            const bool changed = i == 6 && scenario == ZeroCase::Moving && ++reads == 2;
+                            const auto turns = zero ? (i == 6 && scenario == ZeroCase::WrongPosition ? .021 : 0.)
+                                                    : (changed ? .102 : .1);
+                            return std::vector{wire::write(q.id, op, wire::iq24(turns))};
+                        }
+                        if (op == reg::h75_motion) {
+                            auto reply = wire::command(q.id, op);
+                            reply.dlc = 8;
+                            if (!zero || (i == 6 && scenario == ZeroCase::StaleMotion)) reply.data[1] = 1;
+                            return std::vector{reply};
+                        }
+                        return std::vector<can::Message>{};
+                    });
+            pro.lock_h75_pro_brakes(deadline());
+            auto previous = pro.h75_pro_calibration();
+            previous.motor_turns_per_joint_turn[1] = -80.;
+            previous.motor_zero_turns[1] = .1;
+            pro.set_h75_pro_calibration(previous, deadline());
+            (void)pro.read_feedback(deadline());
+            peer->clear_sent();
+            const auto before_write = scenario == ZeroCase::Moving || scenario == ZeroCase::Enabled;
+            const auto success = scenario == ZeroCase::Success;
+            const auto epoch = pro.h75_pro_motion_epoch();
+            auto worker = std::async(std::launch::async, [&] { pro.calibrate_pro_zero(deadline(), epoch); });
+            if (scenario == ZeroCase::Stop) {
+                check(saved_signal.wait_for(1s) == std::future_status::ready, "zero did not reach SAVE");
+                pro.emergency_stop_h75_pro(deadline());
+            }
+            try {
+                worker.get();
+                check(success, "accepted unverified H75 Pro zero");
+            } catch (const can::FaultedError &e) {
+                if (success) throw;
+                if (!before_write)
+                    check(std::string(e.what()).find("unconfirmed; do not retry") != std::string::npos,
+                          "possible drive write did not report an uncertain zero");
+            }
+            const auto calibration = pro.h75_pro_calibration();
+            check(calibration.motor_turns_per_joint_turn == previous.motor_turns_per_joint_turn &&
+                      calibration.motor_zero_turns == (success ? arm::ArmState::Angles{} : previous.motor_zero_turns),
+                  "zero changed gear ratio, retained old offsets or committed a failed calibration");
+            if (success)
+                check(pro.h75_pro_snapshot()->joints[1].angle == 0., "old motion snapshot survived drive zero");
+            size_t writes = 0;
+            for (const auto &frame : peer->sent()) {
+                const auto op = frame.data[0];
+                check(op != reg::brake && op != reg::write_enabled, "zero changed brake or drive power");
+                if (op != reg::calibrate_zero && op != reg::save) continue;
+                check(frame.dlc == 1 && frame.id == pro.state().motor_id(writes / 2) &&
+                          op == (writes % 2 ? reg::save : reg::calibrate_zero),
+                      "zero must send single-byte HOME then SAVE per axis");
+                ++writes;
+            }
+            check(writes == (before_write ? 0 : 14), "missing or repeated Pro drive-zero writes");
+        }
+        session->close_until(deadline());
+    }
+
     void exercise_pro_control(Side side) {
         using namespace transport;
         namespace wire = arm::protocol;
@@ -472,6 +567,7 @@ namespace {
         };
         std::array<Drive, 7> drives;
         std::atomic<bool> alarm{false};
+        std::atomic<bool> reset_clears_alarm{false};
         std::atomic<bool> lose_enable_at_start{false}, stream_started{false}, change_mode{false};
         std::atomic<bool> switch_during_hold{false};
         std::atomic<int> alarm_sweeps_to_disable{0};
@@ -518,6 +614,7 @@ namespace {
                     }
                     if (op == reg::read_enabled) return std::vector{wire::command(q.id, op, axis.enabled)};
                     if (op == reg::read_mode) return std::vector{wire::command(q.id, op, axis.mode)};
+                    if (op == reg::reset && i == 6 && reset_clears_alarm) alarm = false;
                     if (op == reg::h75_alarm) {
                         auto res = wire::command(q.id, op);
                         res.dlc = 3;
@@ -569,6 +666,12 @@ namespace {
             check_batch(28, reg::write_enabled, 1);
             check_batch(35, reg::write_position, original[0]);
             check_batch(42, reg::brake, 1);
+            arm::ArmState::Angles speeds{0, .1, .2, .3, .4, .5, .6};
+            try {
+                pro.write_pro_profile(arm::H75Profile::Velocity, speeds, deadline());
+                throw std::runtime_error("Pro applied a PP speed in CSP");
+            } catch (const can::FaultedError &) {}
+            check(writes().size() == frames.size(), "CSP rejection wrote a PP speed");
             auto replies = pro.h75_pro_target_replies();
             check(replies.back() == (side == Side::kLeft ? std::optional<uint8_t>(0) : std::nullopt),
                   "Pro position replies are optional diagnostics");
@@ -939,7 +1042,52 @@ namespace {
             pro.disable_checked(deadline());
             check(!pro.h75_pro_enable_state(true, deadline()).first.front().enabled.value(),
                   "Pro did not recover from an unknown brake result");
-            pro.enable_checked(deadline());
+            const auto disabled_count = writes().size();
+            try {
+                pro.enable_pro_mode(arm::ControlMode::Current, deadline());
+                throw std::runtime_error("Pro enabled in current mode");
+            } catch (const can::ValidationError &) {}
+            check(writes().size() == disabled_count, "invalid enable mode changed drive state");
+            pro.enable_pro_mode(arm::ControlMode::PP, deadline(), pro.h75_pro_motion_epoch());
+            const auto pp_status = pro.h75_pro_enable_state(true, deadline());
+            check(pp_status.second && std::all_of(pp_status.first.begin(), pp_status.first.end(),
+                    [](const auto &axis) { return axis.mode == 6 && axis.enabled == true; }),
+                  "explicit PP enable did not verify and release seven axes");
+            const auto before_profiles = writes().size();
+            for (const auto axis : {2, 3, 6}) {
+                auto bad = speeds;
+                bad[axis] = axis == 6 ? std::numeric_limits<double>::quiet_NaN() : 1.84;
+                try {
+                    pro.write_pro_profile(arm::H75Profile::Velocity, bad, deadline());
+                    throw std::runtime_error("Pro accepted an invalid profile");
+                } catch (const can::ValidationError &) {}
+            }
+            try {
+                pro.write_pro_profile(arm::H75Profile::Velocity, speeds, deadline(), running);
+                throw std::runtime_error("Pro replayed a profile from before shutdown");
+            } catch (const can::FaultedError &) {}
+            check(writes().size() == before_profiles, "profile validation sent a partial batch");
+            pro.start_h75_pro_polling(100, 0, 0);
+            pro.write_pro_profile(arm::H75Profile::Velocity, speeds, deadline());
+            arm::ArmState::Angles rates_pp{.1, .2, .3, .4, .5, .6, .7};
+            pro.write_pro_profile(arm::H75Profile::Acceleration, rates_pp, deadline());
+            pro.write_pro_profile(arm::H75Profile::Deceleration, rates_pp, deadline());
+            pro.stop_polling();
+            const auto settings = writes();
+            check(settings.size() == before_profiles + 28, "wrong number of PP settings");
+            for (size_t i = 0; i < 7; ++i) {
+                const auto check_setting = [&](size_t offset, uint8_t op, double value) {
+                    const auto &frame = settings[before_profiles + offset];
+                    const auto expected = wire::H75Scale().profile(value, op == reg::write_velocity).first;
+                    check(frame.id == pro.state().motor_id(i) && frame.dlc == 5 && frame.data[0] == op &&
+                              std::equal(expected.begin(), expected.end(), frame.data.begin() + 1),
+                          "PP command did not match H75 IQ24 scaling and per-axis order");
+                };
+                check_setting(i, reg::write_velocity, speeds[i]);
+                check_setting(7 + 2 * i, reg::write_acceleration, rates_pp[i]);
+                check_setting(8 + 2 * i, reg::write_deceleration, rates_pp[i]);
+                check_setting(21 + i, reg::write_deceleration, rates_pp[i]);
+            }
             const auto before_fault = writes().size();
             alarm = true;
             try {
@@ -949,12 +1097,30 @@ namespace {
                 check(std::string(e.what()).find(std::to_string(j7)) != std::string::npos,
                       "stop did not identify the alarmed axis");
             }
-            alarm = false;
             const auto fallback = writes();
             check(pro.h75_pro_software_stopped() && fallback.size() == before_fault + 7 &&
                       std::all_of(fallback.end() - 7, fallback.end(), [](const auto &m) {
                           return m.data[0] == reg::brake && m.data[1] == 0;
                       }), "alarm allowed a hold instead of the stop rollback");
+            try {
+                pro.reset_pro_error(deadline());
+                throw std::runtime_error("reset reported success with a persistent J7 alarm");
+            } catch (const can::FaultedError &error) {
+                check(std::string(error.what()).find(std::to_string(j7)) != std::string::npos,
+                      "reset failed to identify the drive still in alarm");
+            }
+            reset_clears_alarm = true;
+            const auto before_reset = peer->sent().size();
+            pro.reset_pro_error(deadline());
+            const auto reset = peer->sent();
+            check(reset.size() == before_reset + 14 && !alarm && pro.h75_pro_software_stopped(),
+                  "reset did not refresh the alarm or released the software stop");
+            for (size_t i = 0; i < 14; ++i) {
+                const auto &frame = reset[before_reset + i];
+                check(frame.id == pro.state().motor_id(i % 7) && frame.dlc == 1 &&
+                          frame.data[0] == (i < 7 ? reg::reset : reg::h75_alarm),
+                      "reset was not a seven-axis reset followed by alarm readback");
+            }
             pro.disable_checked(deadline());
             pro.release_h75_brakes(deadline());
             const auto released = writes().size();
@@ -1072,5 +1238,9 @@ int main() {
               "a proximal H75 reply must remain an incomplete H75 hint");
         exercise_pro(side);
         exercise_pro_control(side);
+        exercise_pro_zero(side, ZeroCase::Success);
     }
+    for (auto fault : {ZeroCase::Enabled, ZeroCase::Moving, ZeroCase::WrongPosition,
+                       ZeroCase::StaleMotion, ZeroCase::Stop})
+        exercise_pro_zero(Side::kRight, fault);
 }

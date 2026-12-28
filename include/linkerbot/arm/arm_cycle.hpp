@@ -163,10 +163,9 @@ namespace linkerbot::arm {
         }
         inline Feedback extended_feedback(const Frame &msg) noexcept {
             Feedback out{static_cast<int>((msg.id >> 8) & 0xff), {}, false};
-            const auto type = msg.id >> 24;
-            if (classic_rx(msg) && msg.dlc == 8 && (type == protocol::lite::report_off || (type == 2 && (msg.id & 0xff) == protocol::lite::master_id))) {
+            if (protocol::lite::is_feedback(msg) && (msg.id & 0xff) == protocol::lite::master_id) {
                 out.fault = ((msg.id >> 16) & 0xff) != 0x80;
-                out.position = type == 2;
+                out.position = (msg.id >> 24) == 2;
             }
             return out;
         }

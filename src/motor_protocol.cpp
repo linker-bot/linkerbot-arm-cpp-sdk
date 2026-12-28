@@ -334,10 +334,27 @@ namespace linkerbot::arm::protocol {
         return std::trunc((std::clamp(value, lo, hi) - lo) * counts / (hi - lo));
     }
 
+    std::optional<size_t> lite::standard_axis(uint8_t motor) {
+        if (motor >= 51 && motor <= 57) return motor - 51;
+        if (motor >= 61 && motor <= 67) return motor - 61;
+        return std::nullopt;
+    }
+
+    bool lite::is_feedback(const can::Message &frame) noexcept {
+        if (!data_frame(frame, true) || frame.dlc != 8) return false;
+        const auto type = frame.id >> 24;
+        if (type == report_off) return true;
+        if (type != 2 || (frame.id & 0xff) != master_id) return false;
+        // Firmware version replies also use Type 2, but the reserved
+        // prefix lies outside the A7 Lite joint position range.
+        return !(frame.data[0] == 0 && frame.data[1] == 0xc4 && frame.data[2] == 0x56);
+    }
+
     void lite::validate_mit(size_t axis, const MitFields &fields) {
+        if (axis >= axis_limits.size()) throw can::ValidationError("Unknown A7 Lite joint");
         static constexpr const char *names[] = {"position", "velocity", "kp", "kd", "torque"};
         for (size_t i = 0; i < fields.size(); ++i) {
-            const auto [lo, hi] = mit_limits[i];
+            const auto [lo, hi] = axis_limits[axis][i];
             if (lo <= fields[i] && fields[i] <= hi) continue;
             std::ostringstream message;
             message.imbue(std::locale::classic());
@@ -352,9 +369,15 @@ namespace linkerbot::arm::protocol {
     }
 
     can::Message mit(uint8_t motor, double angle, double velocity, double kp, double kd, double torque) {
-        const lite::MitFields values{angle, velocity, kp, kd, torque};
+        const auto axis = lite::standard_axis(motor);
+        if (!axis) throw can::ValidationError("Unknown standalone A7 Lite motor ID");
+        return lite::encode_mit(motor, *axis, {angle, velocity, kp, kd, torque});
+    }
+
+    can::Message lite::encode_mit(uint8_t motor, size_t axis, const MitFields &values) {
+        validate_mit(axis, values);
         const auto field = [&](size_t i) {
-            const auto [lo, hi] = lite::mit_limits[i];
+            const auto [lo, hi] = axis_limits[axis][i];
             return static_cast<uint16_t>(lite::quantize(values[i], lo, hi, 65535.));
         };
         auto frame = packet(0x01000000u | (uint32_t(field(4)) << 8) | motor, 8, true);

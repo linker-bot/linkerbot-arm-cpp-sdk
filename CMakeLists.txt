@@ -25,7 +25,8 @@ add_library(linkerbot::arm ALIAS linkerbot-arm)
 target_include_directories(linkerbot-arm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(linkerbot-arm PUBLIC linkerbot::can)
 target_compile_features(linkerbot-arm PUBLIC cxx_std_17)
-target_compile_definitions(linkerbot-arm PUBLIC LINKERBOT_ARM_HAS_H75_PRO=1
+target_compile_definitions(linkerbot-arm PUBLIC LINKERBOT_ARM_HAS_A7_LITE_AXIS_CODEC=1
+    LINKERBOT_ARM_HAS_H75_PRO=1
     LINKERBOT_ARM_HAS_H75_PRO_CONTROL=1 LINKERBOT_ARM_HAS_DEVICE_RUNTIME=1)
 set_target_properties(linkerbot-arm PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

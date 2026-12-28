@@ -1,5 +1,8 @@
 #pragma once
 
+#define LINKERBOT_ARM_HAS_H75_PRO_PROFILE 1
+#define LINKERBOT_ARM_HAS_H75_PRO_ZERO 1
+
 #include <linkerbot/arm/a7_lite.hpp>
 #include <linkerbot/arm/motor_protocol.hpp>
 #include <linkerbot/arm/kinematics.hpp>
@@ -16,6 +19,7 @@
 namespace linkerbot::arm {
     enum class ArmModel { A7, A7Lite, P7, H75, H75Pro };
     enum class ControlMode { PP, MIT, CSP, Current };
+    enum class H75Profile { Velocity, Acceleration, Deceleration };
     enum class P7Flash { PTM, CurrentLoop };
     class ArmCycle;
 
@@ -321,8 +325,8 @@ namespace linkerbot::arm {
         [[nodiscard]] std::optional<ArmSnapshot> wait_h75_pro_snapshot(
             uint64_t after, transport::Deadline deadline) const;
         void disconnect_h75_pro_snapshots() noexcept;
-        // H75 Pro uses all seven brakes and enables in CSP. Its per-side
-        // defaults can be overridden without writing to any drive.
+        // H75 Pro uses all seven brakes and defaults to CSP. Gear ratios
+        // default to +100 with no extra motor zero on either side.
         [[nodiscard]] H75ProCalibration h75_pro_calibration() const;
         [[nodiscard]] std::pair<std::array<JointFeedback, 7>, bool>
             h75_pro_enable_state(bool refresh, transport::Deadline deadline);
@@ -354,6 +358,16 @@ namespace linkerbot::arm {
         void configure_pro_mode(ControlMode mode, transport::Deadline deadline,
                                 std::optional<uint64_t> expected_epoch = {});
         void enable_pro(transport::Deadline deadline, std::optional<uint64_t> expected_epoch = {});
+        void enable_pro_mode(ControlMode mode, transport::Deadline deadline,
+                             std::optional<uint64_t> expected_epoch = {});
+        // PP drive settings, J1..J7 in rad/s or rad/s². The receipt confirms
+        // physical transmission, not application by the drive.
+        void write_pro_profile(H75Profile profile, const ArmState::Angles &values,
+                               transport::Deadline deadline, std::optional<uint64_t> expected_epoch = {});
+        void reset_pro_error(transport::Deadline deadline, std::optional<uint64_t> expected_epoch = {});
+        // Explicit drive write after locking brakes and disabling all axes.
+        // Live position readback cannot establish persistence after power loss.
+        void calibrate_pro_zero(transport::Deadline deadline, std::optional<uint64_t> expected_epoch = {});
         void release_pro(transport::Deadline deadline, std::optional<uint64_t> expected_epoch = {});
         // Keys are joint numbers J1..J7. Only full batches replace pending
         // full batches; partial updates preserve the order of the FIFO.
